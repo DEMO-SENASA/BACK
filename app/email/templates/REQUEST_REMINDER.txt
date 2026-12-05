@@ -1,0 +1,9 @@
+Recordatorio: tu reserva {{ code }} es mañana
+
+Te recordamos que tu reserva es mañana.
+
+{% include "_summary.txt" %}
+{% if link %}Ver mi reserva:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

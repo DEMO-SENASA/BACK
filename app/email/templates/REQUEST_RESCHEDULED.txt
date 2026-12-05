@@ -1,0 +1,9 @@
+Solicitud {{ code }} reprogramada
+
+Tu solicitud fue reprogramada.
+
+{% include "_summary.txt" %}
+{% if link %}Ver mi reserva:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

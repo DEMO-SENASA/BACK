@@ -1,17 +1,21 @@
-"""Correos de solicitudes (§7): texto simple; las plantillas finales llegan en la Fase 4."""
+"""Correos de solicitudes (§7): arma contexto y enlaces; las plantillas viven en `app/email`."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.models import User, UserRole
-from app.domain.enums import Role, Service
+from app.auth.models import AuthToken, User, UserRole
+from app.core.config import get_settings
+from app.core.security import hash_token, new_opaque_token
+from app.domain.enums import RequesterType, Role, Service
 from app.domain.timeutils import to_lima
 from app.email.outbox import enqueue_email
 from app.requests.models import ReservationRequest
+from app.settings.service import SettingsService
 from app.spaces.models import Space
 
+TRACKING_PURPOSE = "GUEST_TRACKING"
 DAYS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
 MONTHS = [
     "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -43,45 +47,66 @@ def format_range(service: str, start_at: datetime, end_at: datetime) -> str:
     return f"{format_day(start)}, {start:%H:%M}–{end:%H:%M}"
 
 
-_TEXTS: dict[str, tuple[str, str]] = {
-    "REQUEST_RECEIVED": (
-        "Recibimos tu solicitud {code}",
-        "Hola,\n\nRecibimos tu solicitud {code} de {service} ({space}) para {when}.\n"
-        "El Área de Gestión la revisará y te responderá por este medio.\n{link_line}",
-    ),
-    "STAFF_NEW_REQUEST": (
-        "Nueva solicitud {code} pendiente de revisión",
-        "Hay una solicitud {code} de {service} ({space}) para {when} pendiente de revisión.",
-    ),
-    "REQUEST_CANCELLED": (
-        "Solicitud {code} cancelada",
-        "La solicitud {code} de {service} ({space}) para {when} fue cancelada.\nMotivo: {reason}",
-    ),
-    "REQUEST_OBSERVED": (
-        "Solicitud {code} observada: requiere correcciones",
-        "Tu solicitud {code} de {service} ({space}) para {when} fue observada.\n"
-        "Motivo: {reason}\n\nCorrige los datos indicados y vuelve a enviarla aquí: {link}",
-    ),
-    "STAFF_FORWARDED": (
-        "Solicitud {code} derivada para aprobación",
-        "La solicitud {code} de {service} ({space}) para {when} fue derivada para su "
-        "aprobación.{note_line}",
-    ),
-    "REQUEST_APPROVED": (
-        "Solicitud {code} aprobada",
-        "Tu solicitud {code} de {service} fue aprobada.\nAsignado: {assigned}\n"
-        "Fechas: {when}.{note_line}",
-    ),
-    "REQUEST_REJECTED": (
-        "Solicitud {code} rechazada",
-        "Tu solicitud {code} de {service} ({space}) para {when} fue rechazada.\nMotivo: {reason}",
-    ),
-    "REQUEST_RESCHEDULED": (
-        "Solicitud {code} reprogramada",
-        "Tu solicitud {code} de {service} fue reprogramada.\nFechas anteriores: {old_when}\n"
-        "Nuevas fechas: {when}\nAsignado: {assigned}\nMotivo: {reason}",
-    ),
+STATUS_LABELS = {
+    "PENDIENTE": "Pendiente de revisión",
+    "EN_REVISION": "En revisión",
+    "OBSERVADA": "Observada",
+    "DERIVADA": "Derivada para aprobación",
+    "APROBADA": "Aprobada",
+    "RECHAZADA": "Rechazada",
+    "CANCELADA": "Cancelada",
 }
+
+
+def _frontend(path: str) -> str:
+    return f"{get_settings().frontend_base_url.rstrip('/')}{path}"
+
+
+def staff_link(req: ReservationRequest) -> str:
+    return _frontend(f"/gestion/solicitudes/{req.id}")
+
+
+def internal_link(req: ReservationRequest) -> str:
+    return _frontend(f"/app/solicitudes/{req.id}")
+
+
+def tracking_link(code: str, token: str) -> str:
+    return _frontend(f"/seguimiento/{code}?t={token}")
+
+
+async def create_tracking_link(session: AsyncSession, req: ReservationRequest) -> str:
+    """Token de seguimiento nuevo para un solicitante externo (vence en end_at + retención)."""
+    hours = await SettingsService(session).get("personal_data_retention_hours")
+    token = new_opaque_token()
+    session.add(
+        AuthToken(
+            purpose=TRACKING_PURPOSE,
+            token_hash=hash_token(token),
+            request_id=req.id,
+            email=req.requester_email,
+            expires_at=req.end_at + timedelta(hours=hours),
+        )
+    )
+    return tracking_link(req.code, token)
+
+
+async def _link_for(
+    session: AsyncSession, req: ReservationRequest, template: str, staff: bool
+) -> str:
+    """Enlace: personal -> gestión; interno -> app; externo -> seguimiento (token nuevo)."""
+    if staff or template.startswith("STAFF_"):
+        return staff_link(req)
+    if req.requester_type == RequesterType.EXTERNO:
+        return await create_tracking_link(session, req)
+    return internal_link(req)
+
+
+def _space_row(req: ReservationRequest, space_name: str) -> tuple[str, str]:
+    if req.service == Service.HOSPEDAJE:
+        return "Habitaciones", f"{req.requested_units} solicitada(s)"
+    if req.service == Service.ESTACIONAMIENTO:
+        return "Plazas", f"{req.requested_units} en {space_name}"
+    return "Espacio", space_name
 
 
 def request_payload(req: ReservationRequest, space: Space | None, **extra: object) -> dict:
@@ -97,38 +122,31 @@ def request_payload(req: ReservationRequest, space: Space | None, **extra: objec
     }
 
 
-def queue_mail(
+async def queue_mail(
     session: AsyncSession,
     to: str,
     template: str,
     req: ReservationRequest,
     space: Space | None,
+    *,
+    staff: bool = False,
     **extra: object,
 ) -> None:
-    payload = request_payload(req, space, **extra)
-    subject_fmt, body_fmt = _TEXTS[template]
-    link = payload.get("link")
-    fields = {
-        "code": req.code,
+    """Encola el correo de `template`; `staff=True` si el destinatario es personal."""
+    link = extra.pop("link", None) or await _link_for(session, req, template, staff)
+    payload = request_payload(req, space, link=link, **extra)
+    space_label, space_value = _space_row(req, payload["space_name"])
+    context = {
+        **payload,  # incluye los extras (motivo, nota, asignado, etc.)
         "service": SERVICE_LABELS[Service(req.service)],
-        "space": payload["space_name"],
-        "when": payload["when"],
-        "reason": payload.get("reason", ""),
-        "link_line": f"\nSigue el estado de tu solicitud aquí: {link}\n" if link else "",
-        "link": link or "",
-        "assigned": payload.get("assigned", ""),
-        "old_when": payload.get("old_when", ""),
-        "note_line": f"\nNota: {payload['note']}" if payload.get("note") else "",
+        "space_label": space_label,
+        "space": space_value,
+        "status": STATUS_LABELS.get(req.status, req.status),
+        "external": not staff
+        and not template.startswith("STAFF_")
+        and req.requester_type == RequesterType.EXTERNO,
     }
-    enqueue_email(
-        session,
-        to,
-        template,
-        subject_fmt.format(**fields),
-        body_fmt.format(**fields),
-        payload=payload,
-        request_id=req.id,
-    )
+    enqueue_email(session, to, template, context, payload=payload, request_id=req.id)
 
 
 async def active_emails(session: AsyncSession, *roles: Role) -> list[str]:

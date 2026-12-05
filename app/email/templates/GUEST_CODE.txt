@@ -1,0 +1,7 @@
+Tu código de verificación de ReservaEspacios
+
+Tu código de verificación es {{ verification_code }}. Vence en {{ minutes }} minutos.
+
+Si no lo solicitaste, ignora este mensaje.
+
+{% include "_footer.txt" %}

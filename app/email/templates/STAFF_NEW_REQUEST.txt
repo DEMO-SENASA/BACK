@@ -1,0 +1,9 @@
+Nueva solicitud {{ code }} pendiente de revisión
+
+Hay una solicitud nueva pendiente de revisión.
+
+{% include "_summary.txt" %}
+{% if link %}Revisar solicitud:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

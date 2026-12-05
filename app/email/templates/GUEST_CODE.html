@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block title %}Tu código de verificación{% endblock %}
+{% block intro %}Usa este código para continuar con tu solicitud. Vence en {{ minutes }} minutos. Si no lo solicitaste, ignora este mensaje.{% endblock %}
+{% block extra %}
+<p style="margin:0 0 16px 0;padding:16px;text-align:center;background-color:#f3f4f6;border-radius:6px;font-size:32px;letter-spacing:8px;font-weight:bold;color:#183763;">{{ verification_code }}</p>
+{% endblock %}

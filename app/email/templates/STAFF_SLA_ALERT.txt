@@ -1,0 +1,9 @@
+{% if stage == "vencida" %}Plazo vencido{% else %}Plazo por vencer{% endif %}: solicitud {{ code }}
+
+{% if stage == "vencida" %}Venció el plazo de respuesta de esta solicitud.{% else %}El plazo de respuesta vence en menos de 30 minutos.{% endif %}
+
+{% include "_summary.txt" %}
+{% if link %}Atender solicitud:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

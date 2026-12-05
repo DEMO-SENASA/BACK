@@ -1,0 +1,10 @@
+Activa tu cuenta en ReservaEspacios
+
+Hola {{ full_name }},
+
+Para activar tu cuenta ingresa a este enlace (vale {{ hours }} horas).
+
+{% if link %}Enlace de activación:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

@@ -99,12 +99,7 @@ def enqueue_activation_email(session: AsyncSession, settings: Settings, user: Us
         session,
         to=user.email,
         template="ACTIVATION",
-        subject="Activa tu cuenta en ReservaEspacios",
-        body_text=(
-            f"Hola {user.full_name},\n\n"
-            f"Para activar tu cuenta ingresa a este enlace (vale {ACTIVATION_HOURS} horas):\n"
-            f"{link}\n\nSi no solicitaste esta cuenta, ignora este mensaje."
-        ),
+        context={"full_name": user.full_name, "link": link, "hours": ACTIVATION_HOURS},
         payload={"link": link},
     )
 
@@ -215,12 +210,7 @@ async def forgot_password(session: AsyncSession, settings: Settings, email: str)
         session,
         to=user.email,
         template="PASSWORD_RESET",
-        subject="Restablece tu contraseña de ReservaEspacios",
-        body_text=(
-            f"Hola {user.full_name},\n\n"
-            f"Para elegir una nueva contraseña ingresa a este enlace (vale {RESET_HOURS} hora):\n"
-            f"{link}\n\nSi no lo solicitaste, ignora este mensaje."
-        ),
+        context={"full_name": user.full_name, "link": link, "hours": RESET_HOURS},
         payload={"link": link},
     )
     await session.commit()

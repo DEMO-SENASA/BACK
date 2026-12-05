@@ -1,0 +1,9 @@
+Solicitud {{ code }} aprobada
+
+Tu solicitud fue aprobada.
+
+{% include "_summary.txt" %}
+{% if link %}Ver mi reserva:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

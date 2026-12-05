@@ -1,4 +1,4 @@
-"""CLI de administración: `activation-link <correo>` y `anonymize` (uv run python -m app.cli)."""
+"""CLI: `activation-link`, `anonymize`, `run-jobs` y `worker` (uv run python -m app.cli)."""
 
 import argparse
 import asyncio
@@ -31,16 +31,53 @@ async def _anonymize() -> int:
         await engine.dispose()
 
 
+async def _run_jobs() -> dict[str, int]:
+    from app.email.sender import build_sender
+    from app.jobs.service import run_all
+
+    settings = get_settings()
+    engine = create_engine(settings.database_url)
+    try:
+        return await run_all(create_session_factory(engine), build_sender(settings))
+    finally:
+        await engine.dispose()
+
+
+async def _worker() -> None:
+    from app.core.logging import configure_logging
+    from app.email.sender import build_sender
+    from app.jobs.runner import run_forever
+
+    settings = get_settings()
+    configure_logging(settings)
+    engine = create_engine(settings.database_url)
+    try:
+        await run_forever(
+            create_session_factory(engine), build_sender(settings), settings.jobs_interval_seconds
+        )
+    finally:
+        await engine.dispose()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
     link = sub.add_parser("activation-link", help="Genera un enlace de activación (24 h).")
     link.add_argument("email")
     sub.add_parser("anonymize", help="Anonimiza datos personales vencidos (retención).")
+    sub.add_parser("run-jobs", help="Ejecuta una vez las tareas periódicas y el envío de correos.")
+    sub.add_parser("worker", help="Bucle de tareas periódicas (proceso aparte).")
     args = parser.parse_args(argv)
     try:
         if args.command == "anonymize":
             print(f"Solicitudes anonimizadas: {asyncio.run(_anonymize())}")
+        elif args.command == "run-jobs":
+            print(asyncio.run(_run_jobs()))
+        elif args.command == "worker":
+            try:
+                asyncio.run(_worker())
+            except KeyboardInterrupt:
+                pass
         else:
             print(asyncio.run(_activation_link(args.email)))
     except AppError as exc:
