@@ -1,0 +1,9 @@
+Solicitud {{ code }} cancelada
+
+La solicitud fue cancelada.
+
+{% include "_summary.txt" %}
+{% if link %}Ver solicitud:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

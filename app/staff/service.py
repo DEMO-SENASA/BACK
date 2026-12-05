@@ -10,7 +10,6 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.models import OrgUnit, User
-from app.core.config import get_settings
 from app.core.dberrors import EXCLUSION_VIOLATION, pg_sqlstate
 from app.core.errors import AppError
 from app.domain.enums import EventAction, RequesterType, Role, Service
@@ -373,10 +372,12 @@ class StaffService:
             else None
         )
 
-    def _mail_requester(self, req, space, template: str, actor: Actor, **extra: object) -> None:
+    async def _mail_requester(
+        self, req, space, template: str, actor: Actor, **extra: object
+    ) -> None:
         to = req.requester_email
         if to and str(to).lower() != (actor.email or "").lower():
-            emails.queue_mail(self.session, str(to), template, req, space, **extra)
+            await emails.queue_mail(self.session, str(to), template, req, space, **extra)
 
     async def _finish(self, req: ReservationRequest, user: User) -> StaffRequestDetailOut:
         await self.session.commit()
@@ -394,14 +395,8 @@ class StaffService:
         reason = self._reason(reason)
         actor = Actor.of_user(user)
         await self.workflow.transition(req, "observe", actor, reason)
-        base = get_settings().frontend_base_url.rstrip("/")
-        link = (
-            f"{base}/app/solicitudes/{req.id}"
-            if req.requester_type == RequesterType.INTERNO
-            else f"{base}/solicitar"
-        )
-        self._mail_requester(
-            req, await self._space_of(req), "REQUEST_OBSERVED", actor, reason=reason, link=link
+        await self._mail_requester(
+            req, await self._space_of(req), "REQUEST_OBSERVED", actor, reason=reason
         )
         return await self._finish(req, user)
 
@@ -415,7 +410,7 @@ class StaffService:
         space = await self._space_of(req)
         for to in await emails.active_emails(self.session, Role.APROBADOR):
             if to.lower() != (user.email or "").lower():
-                emails.queue_mail(self.session, to, "STAFF_FORWARDED", req, space, note=note)
+                await emails.queue_mail(self.session, to, "STAFF_FORWARDED", req, space, note=note)
         return await self._finish(req, user)
 
     async def reject(
@@ -425,7 +420,7 @@ class StaffService:
         reason = self._reason(reason)
         actor = Actor.of_user(user)
         await self.workflow.transition(req, "reject", actor, reason)
-        self._mail_requester(
+        await self._mail_requester(
             req, await self._space_of(req), "REQUEST_REJECTED", actor, reason=reason
         )
         return await self._finish(req, user)
@@ -437,7 +432,7 @@ class StaffService:
         reason = self._reason(reason)
         actor = Actor.of_user(user)
         await self.workflow.transition(req, "cancel-staff", actor, reason)
-        self._mail_requester(
+        await self._mail_requester(
             req, await self._space_of(req), "REQUEST_CANCELLED", actor, reason=reason
         )
         return await self._finish(req, user)
@@ -570,7 +565,7 @@ class StaffService:
         )
         await self.workflow.transition(req, "approve", actor, note, now=now)
         service = Service(req.service)
-        self._mail_requester(
+        await self._mail_requester(
             req,
             await self._space_of(req),
             "REQUEST_APPROVED",
@@ -630,7 +625,7 @@ class StaffService:
             },
             now=now,
         )
-        self._mail_requester(
+        await self._mail_requester(
             req,
             space,
             "REQUEST_RESCHEDULED",

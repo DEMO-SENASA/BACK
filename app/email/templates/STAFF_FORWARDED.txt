@@ -1,0 +1,9 @@
+Solicitud {{ code }} derivada para aprobación
+
+Una solicitud revisada espera tu aprobación.
+
+{% include "_summary.txt" %}
+{% if link %}Revisar solicitud:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

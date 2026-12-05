@@ -33,9 +33,8 @@ def test_enqueue_email_logs_code_in_local(make_app, monkeypatch):
         enqueue_email(
             AsyncSession(),
             to="a@b.pe",
-            template="guest_code",
-            subject="Código",
-            body_text="x",
+            template="GUEST_CODE",
+            context={"verification_code": "123456", "minutes": 10},
             payload={"code": "123456"},
             request_id=uuid.uuid4(),
         )

@@ -44,8 +44,9 @@ Usuarios internos con correo `@senasa.gob.pe` (dominio en `app_settings.allowed_
   path `/api`). El front debe enviar `credentials: "include"`. Las escrituras con `Origin` ajeno
   a `CORS_ORIGINS` se rechazan (`CSRF_ORIGIN`). 5 fallos seguidos bloquean 15 minutos.
 - Recuperación: `POST /api/auth/password/forgot` y `/password/reset` (enlace de 1 h).
-- Los correos solo se encolan en `email_outbox`; el envío real llega en la Fase 4. En entorno
-  `local` el asunto y el enlace se imprimen en el log.
+- Los correos se encolan en `email_outbox` y los envía el despachador (ver «Correo y tareas
+  periódicas»). En entorno `local` el asunto, el enlace/código y el destinatario enmascarado se
+  imprimen en el log.
 - Roles: `require_roles("ADMIN", ...)` en `app/auth/deps.py`.
 - Límite de intentos en memoria por IP (una sola instancia).
 
@@ -136,3 +137,43 @@ tests/
 ```
 
 Errores: todas las respuestas de error usan `{"error": {"code", "message", "details"}}`.
+
+## Correo y tareas periódicas
+
+Cada correo se renderiza al encolarse (HTML + texto, plantillas Jinja2 en `app/email/templates/`,
+una por evento) y se guarda en `email_outbox`. El despachador (`app/email/dispatcher.py`) toma los
+pendientes con `FOR UPDATE SKIP LOCKED`, los envía y reintenta con espera de 1, 5, 15, 60 y 360 min;
+tras 6 fallos queda `FAILED` sin más reintentos. Un fallo de envío nunca revierte la acción.
+
+| Variable | Descripción | Por defecto |
+|---|---|---|
+| `EMAIL_PROVIDER` | `console` (solo log), `smtp` o `resend` | `console` en test, `smtp` en el resto |
+| `EMAIL_FROM` | Remitente | `SENASA Reservas <no-reply@localhost>` |
+| `SMTP_HOST` / `SMTP_PORT` | Servidor SMTP | `localhost` / `1025` (Mailpit) |
+| `SMTP_USER` / `SMTP_PASSWORD` | Credenciales (opcionales) | — |
+| `SMTP_STARTTLS` | Activa STARTTLS | `false` |
+| `RESEND_API_KEY` | Clave de Resend (si `EMAIL_PROVIDER=resend`) | — |
+| `JOBS_IN_PROCESS` | Bucle de tareas dentro de la API | `true` solo en local |
+| `JOBS_INTERVAL_SECONDS` | Cada cuánto despacha el bucle | `30` |
+| `JOBS_TOKEN` | Habilita `POST /api/internal/run-jobs` | — (sin valor: 404) |
+
+**Local con Mailpit**: `mailpit --smtp 127.0.0.1:1025 --listen 127.0.0.1:8025` y abre
+http://localhost:8025. Con `ENVIRONMENT=local` la API despacha sola cada 30 s.
+
+**Tareas** (idempotentes): alertas de plazo al personal (`STAFF_SLA_ALERT`, a ≤30 min y vencido),
+recordatorio 24 h antes de la reserva (`REQUEST_REMINDER`) y anonimización por retención. Las
+alertas, recordatorios y anonimización corren cada 5 min; el despacho, en cada vuelta.
+
+**Hosting gratuito (el servicio se duerme)**: define `JOBS_TOKEN`, pon `JOBS_IN_PROCESS=false` y
+programa un cron externo cada 5 min:
+
+```bash
+curl -X POST https://<api>/api/internal/run-jobs -H "X-Jobs-Token: $JOBS_TOKEN"
+```
+
+Responde un resumen (`sla_alerts`, `reminders`, `anonymized`, `emails_sent`). También hay CLI:
+`uv run python -m app.cli run-jobs` (una vez) y `uv run python -m app.cli worker` (bucle).
+
+**Enlaces**: personal `…/gestion/solicitudes/{id}`; internos `…/app/solicitudes/{id}`; externos
+`…/seguimiento/{código}?t={token}` (token de seguimiento nuevo en cada correo; vence en
+`end_at` + retención).

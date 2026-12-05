@@ -1,0 +1,9 @@
+Solicitud {{ code }} observada: requiere correcciones
+
+Tu solicitud fue observada. Corrige los datos indicados y vuelve a enviarla.
+
+{% include "_summary.txt" %}
+{% if link %}Corrige y reenvía tu solicitud aquí:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

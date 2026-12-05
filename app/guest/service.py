@@ -54,11 +54,7 @@ async def send_code(session: AsyncSession, settings: Settings, email: str) -> No
         session,
         to=email,
         template="GUEST_CODE",
-        subject="Tu código de verificación de ReservaEspacios",
-        body_text=(
-            f"Tu código de verificación es {code}. Vence en {CODE_MINUTES} minutos.\n\n"
-            "Si no lo solicitaste, ignora este mensaje."
-        ),
+        context={"verification_code": code, "minutes": CODE_MINUTES, "external": True},
         payload={"code": code},
     )
     await session.commit()

@@ -516,7 +516,7 @@ async def test_detail_shows_full_documents(client, db):
     link = await scalar(
         db, "SELECT payload->>'link' FROM email_outbox WHERE template = 'REQUEST_OBSERVED'"
     )
-    assert link.endswith("/solicitar")
+    assert "/seguimiento/RES-" in link and "?t=" in link
     assert await outbox(db, "REQUEST_OBSERVED") == ["externo@gmail.com"]
 
 

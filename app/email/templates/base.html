@@ -1,0 +1,74 @@
+{#- Layout de correo: tablas y estilos inline (compatibilidad con clientes de correo), 600 px. -#}
+{%- macro row(label, value) -%}
+{%- if value %}
+<tr>
+  <td style="padding:6px 12px 6px 0;color:#6b7280;font-size:14px;vertical-align:top;white-space:nowrap;">{{ label }}</td>
+  <td style="padding:6px 0;color:#1f2937;font-size:14px;vertical-align:top;">{{ value }}</td>
+</tr>
+{%- endif -%}
+{%- endmacro -%}
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ subject }}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#eef1f5;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#eef1f5;">
+<tr><td align="center" style="padding:24px 12px;">
+  <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;background-color:#ffffff;border-radius:8px;overflow:hidden;font-family:Arial,Helvetica,sans-serif;">
+    <tr>
+      <td style="background-color:#183763;padding:20px 28px;">
+        <div style="color:#ffffff;font-size:18px;font-weight:bold;">SENASA · Reserva de espacios</div>
+        <div style="color:#ffffff;font-size:13px;padding-top:4px;">Servicio Nacional de Sanidad Agraria</div>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:28px;color:#1f2937;font-size:15px;line-height:1.5;">
+        <h1 style="margin:0 0 16px 0;font-size:20px;color:#183763;">{% block title %}{% endblock %}</h1>
+        {%- if full_name %}
+        <p style="margin:0 0 12px 0;">Hola {{ full_name }},</p>
+        {%- endif %}
+        <p style="margin:0 0 16px 0;">{% block intro %}{% endblock %}</p>
+        {%- block extra %}{% endblock %}
+        {%- if code %}
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="width:100%;margin:0 0 16px 0;border-top:1px solid #e5e7eb;border-bottom:1px solid #e5e7eb;">
+          {{ row("Código", code) }}
+          {{ row("Servicio", service) }}
+          {{ row(space_label|default("Espacio"), space) }}
+          {{ row("Fecha y horario", when) }}
+          {{ row("Fechas anteriores", old_when) }}
+          {{ row("Asignado", assigned) }}
+          {{ row("Estado", status) }}
+          {{ row("Plazo de respuesta", due_when) }}
+        </table>
+        {%- endif %}
+        {%- if reason %}
+        <p style="margin:0 0 16px 0;padding:12px;background-color:#f3f4f6;border-left:4px solid #183763;"><strong>Motivo:</strong> {{ reason }}</p>
+        {%- endif %}
+        {%- if note %}
+        <p style="margin:0 0 16px 0;padding:12px;background-color:#f3f4f6;border-left:4px solid #183763;"><strong>Nota:</strong> {{ note }}</p>
+        {%- endif %}
+        {%- if link %}
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:8px 0 16px 0;">
+          <tr><td style="background-color:#183763;border-radius:6px;">
+            <a href="{{ link }}" style="display:inline-block;padding:12px 24px;color:#ffffff;font-size:15px;font-weight:bold;text-decoration:none;">{% block cta %}Ver solicitud{% endblock %}</a>
+          </td></tr>
+        </table>
+        <p style="margin:0 0 8px 0;font-size:12px;color:#6b7280;">Si el botón no funciona, copia este enlace en tu navegador:<br><span style="word-break:break-all;">{{ link }}</span></p>
+        {%- endif %}
+        {%- block after %}{% endblock %}
+      </td>
+    </tr>
+    <tr>
+      <td style="background-color:#f3f4f6;padding:16px 28px;color:#6b7280;font-size:12px;line-height:1.5;">
+        Este es un mensaje automático, no respondas a este correo.
+        {%- if external %}<br>Usamos tus datos solo para gestionar esta reserva y los anonimizamos poco después de atenderla (Ley 29733).{% endif %}
+      </td>
+    </tr>
+  </table>
+</td></tr>
+</table>
+</body>
+</html>

@@ -9,9 +9,8 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.models import AuthToken, OrgUnit
-from app.core.config import get_settings
 from app.core.errors import AppError
-from app.core.security import hash_token, new_opaque_token
+from app.core.security import hash_token
 from app.domain.enums import (
     ActorType,
     EventAction,
@@ -302,7 +301,7 @@ class RequestService:
 
     async def _notify_staff_new(self, req: ReservationRequest, space: Space | None) -> None:
         for to in await emails.active_emails(self.session, Role.REVISOR):
-            emails.queue_mail(self.session, to, "STAFF_NEW_REQUEST", req, space)
+            await emails.queue_mail(self.session, to, "STAFF_NEW_REQUEST", req, space)
 
     async def create(
         self, actor: Actor, payload: RequestIn, now: datetime | None = None
@@ -321,7 +320,7 @@ class RequestService:
             link = await self._create_tracking_link(req)
         to = req.requester_email
         if to:
-            emails.queue_mail(
+            await emails.queue_mail(
                 self.session, str(to), "REQUEST_RECEIVED", req, draft.space, link=link
             )
         await self._notify_staff_new(req, draft.space)
@@ -345,18 +344,7 @@ class RequestService:
         return req.end_at + timedelta(hours=hours)
 
     async def _create_tracking_link(self, req: ReservationRequest) -> str:
-        token = new_opaque_token()
-        self.session.add(
-            AuthToken(
-                purpose=TRACKING_PURPOSE,
-                token_hash=hash_token(token),
-                request_id=req.id,
-                email=req.requester_email,
-                expires_at=await self._tracking_expiry(req),
-            )
-        )
-        base = get_settings().frontend_base_url.rstrip("/")
-        return f"{base}/seguimiento/{req.code}?t={token}"
+        return await emails.create_tracking_link(self.session, req)
 
     async def resubmit(
         self, actor: Actor, req: ReservationRequest, payload: RequestIn, now: datetime | None = None
@@ -411,12 +399,14 @@ class RequestService:
         await self.workflow.transition(req, "cancel", actor, reason, now=now)
         extra = {"reason": req.cancel_reason}
         if req.requester_email:
-            emails.queue_mail(
+            await emails.queue_mail(
                 self.session, str(req.requester_email), "REQUEST_CANCELLED", req, space, **extra
             )
         if was_approved:
             for to in await emails.active_emails(self.session, Role.REVISOR, Role.APROBADOR):
-                emails.queue_mail(self.session, to, "REQUEST_CANCELLED", req, space, **extra)
+                await emails.queue_mail(
+                    self.session, to, "REQUEST_CANCELLED", req, space, staff=True, **extra
+                )
         await self.session.commit()
         return req
 

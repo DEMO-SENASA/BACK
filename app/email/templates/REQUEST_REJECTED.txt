@@ -1,0 +1,9 @@
+Solicitud {{ code }} rechazada
+
+Tu solicitud fue rechazada.
+
+{% include "_summary.txt" %}
+{% if link %}Ver mi solicitud:
+{{ link }}
+
+{% endif %}{% include "_footer.txt" %}

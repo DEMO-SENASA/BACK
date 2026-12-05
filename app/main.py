@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -12,8 +13,11 @@ from app.core.csrf import CsrfOriginMiddleware
 from app.core.db import create_engine, create_session_factory
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging
+from app.email.sender import build_sender
 from app.guest.router import router as guest_router
 from app.health.router import router as health_router
+from app.jobs.router import router as jobs_router
+from app.jobs.runner import run_forever
 from app.org_units.router import router as admin_org_units_router
 from app.requests.router import guest_router as guest_requests_router
 from app.requests.router import router as requests_router
@@ -34,7 +38,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         engine = create_engine(settings.database_url)
         app.state.engine = engine
         app.state.session_factory = create_session_factory(engine)
+        app.state.email_sender = build_sender(settings)
+        app.state.jobs_task = None
+        if settings.run_jobs_in_process:
+            app.state.jobs_task = asyncio.create_task(
+                run_forever(
+                    app.state.session_factory,
+                    app.state.email_sender,
+                    settings.jobs_interval_seconds,
+                )
+            )
         yield
+        if app.state.jobs_task is not None:
+            app.state.jobs_task.cancel()
+            await asyncio.gather(app.state.jobs_task, return_exceptions=True)
         await engine.dispose()
 
     app = FastAPI(title="ReservaEspacios SENASA API", lifespan=lifespan)
@@ -66,6 +83,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(tracking_router, prefix="/api")
     app.include_router(staff_requests_router, prefix="/api")
     app.include_router(staff_calendar_router, prefix="/api")
+    app.include_router(jobs_router, prefix="/api")
     return app
 
 
