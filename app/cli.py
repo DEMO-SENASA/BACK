@@ -1,4 +1,4 @@
-"""CLI de administración: `uv run python -m app.cli activation-link <correo>`."""
+"""CLI de administración: `activation-link <correo>` y `anonymize` (uv run python -m app.cli)."""
 
 import argparse
 import asyncio
@@ -20,14 +20,29 @@ async def _activation_link(email: str) -> str:
         await engine.dispose()
 
 
+async def _anonymize() -> int:
+    from app.maintenance.service import anonymize_expired
+
+    engine = create_engine(get_settings().database_url)
+    try:
+        async with create_session_factory(engine)() as session:
+            return await anonymize_expired(session)
+    finally:
+        await engine.dispose()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
     link = sub.add_parser("activation-link", help="Genera un enlace de activación (24 h).")
     link.add_argument("email")
+    sub.add_parser("anonymize", help="Anonimiza datos personales vencidos (retención).")
     args = parser.parse_args(argv)
     try:
-        print(asyncio.run(_activation_link(args.email)))
+        if args.command == "anonymize":
+            print(f"Solicitudes anonimizadas: {asyncio.run(_anonymize())}")
+        else:
+            print(asyncio.run(_activation_link(args.email)))
     except AppError as exc:
         print(exc.message, file=sys.stderr)
         return 1

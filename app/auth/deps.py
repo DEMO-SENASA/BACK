@@ -46,3 +46,15 @@ def require_roles(*roles: str) -> Callable[..., User]:
         return user
 
     return dependency
+
+
+async def get_optional_user(
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    access_token: Annotated[str | None, Cookie()] = None,
+) -> User | None:
+    """Usuario de la sesión si existe y es válida; None (sin error) si no."""
+    try:
+        return await get_current_user(request, session, access_token)
+    except AppError:
+        return None
