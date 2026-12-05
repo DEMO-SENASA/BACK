@@ -73,6 +73,41 @@ Detrás de un proxy (Render) define `TRUSTED_PROXY_HOPS` (normalmente 1) para qu
 Rutas `/api/admin/users` (solo rol ADMIN): listado con `q`, `role`, `status`, `page`, `page_size`; `PATCH /{id}` (estado, unidad, cargo, teléfono); `PUT /{id}/roles` (SOLICITANTE siempre se conserva); `POST /{id}/activation-link` (reenvía la activación a una cuenta pendiente).
 Reglas: no puedes deshabilitarte ni quitarte tu rol ADMIN, y siempre debe quedar un ADMIN activo. Un usuario deshabilitado pierde su sesión en la siguiente petición.
 
+## Reservas: catálogo, disponibilidad y configuración
+
+Fase 3a (la especificación completa está en `docs/fase-3-reservas.md`). Todo parámetro de negocio sale de `app_settings` (clave global) o del override del espacio (`SettingsService.effective`); no hay constantes en el código. La zona de negocio es `America/Lima` y la BD guarda `timestamptz`; una fecha sin zona en un filtro se interpreta como hora de Lima.
+
+Públicos (sin sesión):
+- `GET /api/spaces?service&for=external|internal`: espacios activos con horario y anticipación efectivos.
+- `GET /api/activity-types?service`: tipos de actividad activos por prioridad.
+- `GET /api/availability?space_id|service&from&to` (máx. 62 días): por horas, `intervals` RESERVED/BLOCKED; estacionamiento, `segments` con `used`/`capacity` (más los bloqueos en `intervals`); hospedaje, `nights` con `free_rooms`/`total_rooms` y `free_room_ids` solo para REVISOR, APROBADOR o ADMIN con sesión. Nunca devuelve datos del solicitante.
+
+Administración:
+- ADMIN: `GET /api/admin/settings`, `PUT /api/admin/settings/{key}`; `GET /api/admin/spaces`, `PATCH /api/admin/spaces/{id}`; `GET/POST /api/admin/org-units`, `PATCH /api/admin/org-units/{id}`.
+- REVISOR o ADMIN: `GET/POST /api/staff/blocks`, `PATCH/DELETE /api/staff/blocks/{id}`. Un bloqueo que choca con reservas aprobadas se crea igual y responde `affected_requests` (códigos) para reprogramarlas.
+
+Piezas reutilizables: `app/domain/timeutils.py` (validación de horarios, rango de hospedaje, anticipación y plazo de respuesta), `app/spaces/availability.py` (`AvailabilityService`) y `tests/factories.py`. Las pruebas restauran el catálogo en cada test re-ejecutando los seeds de `DB/seed` (el repo DB debe estar junto a BACK).
+
+## Solicitudes (solicitante e invitado)
+
+Módulo `app/requests/`: `schemas.py` (entrada discriminada por `service`), `service.py` (reglas de la especificación §2, reenvío, cancelación, consulta), `workflow.py` (máquina de estados y registro de eventos, reutilizable por el personal) y `emails.py` (correos encolados en la misma transacción).
+
+- Interno: `POST /api/requests`, `GET /api/requests/mine`, `GET|PUT /api/requests/{id}`, `POST /api/requests/{id}/cancel`.
+- Invitado (sesión por correo): `POST|GET /api/guest/requests`, `GET|PUT /api/guest/requests/{code}`, `POST /api/guest/requests/{code}/cancel`.
+- Seguimiento sin sesión: `GET /api/tracking/{code}?t=` y `POST /api/tracking/{code}/cancel` (token `GUEST_TRACKING` enviado por correo; límite de 30 intentos por 10 minutos y por IP).
+- Documentos siempre enmascarados salvo los últimos 3 caracteres; el seguimiento por enlace no devuelve teléfono ni documentos. Las solicitudes anonimizadas muestran `[anonimizado]` y no admiten acciones.
+
+## Flujo del personal, calendario y mantenimiento
+
+Endpoints bajo `/api/staff` (REVISOR, APROBADOR o ADMIN para leer; cada acción exige su rol, ver `docs/fase-3-reservas.md` §4):
+
+- `GET /api/staff/requests` (bandeja: filtros `status`, `service`, `space_id`, `from`, `to`, `q`, `overdue`, `requester_type`; vencidas primero), `GET /api/staff/requests/counters`, `GET /api/staff/requests/{id}` (detalle con `allowed_actions` y `conflicts`).
+- Acciones `POST /api/staff/requests/{id}/{start-review|observe|forward|approve|reject|cancel|reschedule}`. Aprobar y reprogramar crean las asignaciones en un SAVEPOINT: si la BD rechaza el cruce o el cupo (23P01) responde 409 `SLOT_UNAVAILABLE` y no cambia nada; un bloqueo da 409 `SLOT_BLOCKED`. En hospedaje se envían `room_ids`.
+- `GET /api/staff/calendar?from&to&space_id&service&include_pending` (máx. 62 días).
+- Cada acción encola el correo correspondiente en `email_outbox` (nunca al propio actor).
+
+Mantenimiento: `uv run python -m app.cli anonymize` anonimiza los datos personales de solicitudes externas resueltas tras `personal_data_retention_hours` e invalida sus tokens de seguimiento. El programador periódico llega en la Fase 4.
+
 ## Pruebas y calidad
 
 Las pruebas usan la base `reservas_test` (PostgreSQL real, debe existir).
@@ -90,6 +125,11 @@ app/
   health/        # GET /api/health
   auth/          # registro, activación, login, sesión, recuperación, /org-units
   email/         # cola de correos (email_outbox)
+  domain/        # enums y reglas de tiempo (timeutils)
+  settings/      # app_settings: SettingsService y /admin/settings
+  spaces/        # catálogo, disponibilidad, bloqueos y administración de espacios
+  requests/      # solicitudes: API del solicitante/invitado, workflow y correos
+  org_units/     # administración de unidades orgánicas
   cli.py         # comandos de administración
   <modulo>/      # futuros: router.py, schemas.py, service.py, models.py
 tests/

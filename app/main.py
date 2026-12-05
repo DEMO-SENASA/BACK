@@ -14,6 +14,15 @@ from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging
 from app.guest.router import router as guest_router
 from app.health.router import router as health_router
+from app.org_units.router import router as admin_org_units_router
+from app.requests.router import guest_router as guest_requests_router
+from app.requests.router import router as requests_router
+from app.requests.router import tracking_router
+from app.settings.router import router as settings_router
+from app.spaces.admin_router import blocks_router, spaces_router
+from app.spaces.router import router as catalog_router
+from app.staff.router import calendar_router as staff_calendar_router
+from app.staff.router import router as staff_requests_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -47,6 +56,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(org_units_router, prefix="/api")
     app.include_router(guest_router, prefix="/api")
     app.include_router(admin_users_router, prefix="/api")
+    app.include_router(catalog_router, prefix="/api")
+    app.include_router(settings_router, prefix="/api")
+    app.include_router(spaces_router, prefix="/api")
+    app.include_router(blocks_router, prefix="/api")
+    app.include_router(admin_org_units_router, prefix="/api")
+    app.include_router(requests_router, prefix="/api")
+    app.include_router(guest_requests_router, prefix="/api")
+    app.include_router(tracking_router, prefix="/api")
+    app.include_router(staff_requests_router, prefix="/api")
+    app.include_router(staff_calendar_router, prefix="/api")
     return app
 
 

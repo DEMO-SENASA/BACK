@@ -1,0 +1,649 @@
+"""Solicitudes del solicitante (interno o invitado): creación, reenvío, cancelación y consulta."""
+
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.auth.models import AuthToken, OrgUnit
+from app.core.config import get_settings
+from app.core.errors import AppError
+from app.core.security import hash_token, new_opaque_token
+from app.domain.enums import (
+    ActorType,
+    EventAction,
+    RequesterType,
+    Role,
+    Service,
+)
+from app.domain.enums import RequestStatus as S
+from app.domain.timeutils import (
+    advance_text,
+    check_advance,
+    compute_response_due,
+    lodging_range,
+    to_lima,
+    validate_hourly_slot,
+)
+from app.requests import emails
+from app.requests.models import RequestEvent, RequestGuest, ReservationRequest
+from app.requests.schemas import (
+    ActivityTypeRefOut,
+    AssignmentOut,
+    EventOut,
+    GuestOut,
+    LodgingRequestIn,
+    OrgUnitRefOut,
+    RequestDetailOut,
+    RequesterOut,
+    RequestIn,
+    RequestPageOut,
+    RequestSummaryOut,
+    SpaceRefOut,
+)
+from app.requests.workflow import Actor, RequestWorkflow
+from app.settings.service import SettingsService
+from app.spaces.availability import AvailabilityService
+from app.spaces.models import ActivityType, RequestAssignment, Space
+
+TRACKING_PURPOSE = "GUEST_TRACKING"
+ANONYMIZED = "[anonimizado]"
+EXTERNAL_BLOCKED = frozenset({Service.COCINA, Service.COMEDOR})
+CANCELLABLE = (S.PENDIENTE, S.EN_REVISION, S.OBSERVADA, S.DERIVADA, S.APROBADA)
+NOT_FOUND = AppError("REQUEST_NOT_FOUND", "No encontramos la solicitud.", 404)
+
+
+def mask_doc(number: str | None) -> str | None:
+    """Oculta el documento salvo sus últimos 3 caracteres."""
+    if not number:
+        return None
+    return "*" * max(len(number) - 3, 3) + number[-3:]
+
+
+@dataclass
+class Draft:
+    values: dict[str, Any]
+    guests: list[Any]
+    space: Space | None
+
+
+class RequestService:
+    def __init__(self, session: AsyncSession, settings: SettingsService | None = None) -> None:
+        self.session = session
+        self.settings = settings or SettingsService(session)
+        self.availability = AvailabilityService(session, self.settings)
+        self.workflow = RequestWorkflow(session)
+
+    # --- Reglas de §2 ---
+
+    async def _resolve_space(self, payload: RequestIn) -> Space | None:
+        service = Service(payload.service)
+        if service == Service.HOSPEDAJE:
+            return None
+        space_id = payload.space_id  # type: ignore[union-attr]
+        if space_id is not None:
+            space = await self.session.get(Space, space_id)
+            if space is None or not space.active or space.service != service:
+                raise AppError("SPACE_INVALID", "El espacio no está disponible.", 422)
+            return space
+        rows = list(
+            await self.session.scalars(
+                select(Space).where(Space.service == service, Space.active.is_(True))
+            )
+        )
+        if len(rows) != 1:
+            raise AppError("SPACE_INVALID", "Indica el espacio que deseas reservar.", 422)
+        return rows[0]
+
+    async def _check_external(self, service: Service, space: Space | None) -> None:
+        if service in EXTERNAL_BLOCKED:
+            allowed = False
+        elif space is not None:
+            allowed = space.allow_external
+        else:
+            allowed = bool(
+                await self.session.scalar(
+                    select(func.count())
+                    .select_from(Space)
+                    .where(
+                        Space.service == service,
+                        Space.active.is_(True),
+                        Space.allow_external.is_(True),
+                    )
+                )
+            )
+        if not allowed:
+            raise AppError(
+                "EXTERNAL_NOT_ALLOWED",
+                "Este servicio no está disponible para solicitantes externos.",
+                403,
+            )
+
+    async def _active_org_unit(self, org_unit_id: uuid.UUID) -> uuid.UUID:
+        unit = await self.session.get(OrgUnit, org_unit_id)
+        if unit is None or not unit.active:
+            raise AppError("ORG_UNIT_INVALID", "La unidad orgánica no es válida.", 422)
+        return unit.id
+
+    def _requester_values(
+        self, actor: Actor, payload: RequestIn, existing: ReservationRequest | None, now: datetime
+    ) -> dict[str, Any]:
+        if actor.type == ActorType.USER:
+            user = actor.user
+            assert user is not None
+            return {
+                "requester_type": RequesterType.INTERNO,
+                "user_id": user.id,
+                "requester_name": user.full_name,
+                "requester_email": user.email,
+                "requester_phone": user.phone,
+            }
+        data = payload.requester
+        if data is None and existing is None:
+            raise AppError("REQUESTER_REQUIRED", "Indica tus datos como solicitante externo.", 422)
+        consent = existing.privacy_consent_at if existing else None
+        if payload.privacy_consent is True:
+            consent = now
+        if consent is None:
+            raise AppError(
+                "PRIVACY_CONSENT_REQUIRED",
+                "Debes aceptar el tratamiento de tus datos personales.",
+                422,
+            )
+        values: dict[str, Any] = {
+            "requester_type": RequesterType.EXTERNO,
+            "user_id": None,
+            "requester_email": actor.email,
+            "privacy_consent_at": consent,
+        }
+        if data is not None:
+            values |= {
+                "requester_name": data.full_name,
+                "requester_phone": data.phone,
+                "requester_doc_type": data.doc_type,
+                "requester_doc_number": data.doc_number,
+                "organization_name": data.organization_name,
+            }
+        return values
+
+    async def _build(
+        self,
+        actor: Actor,
+        payload: RequestIn,
+        now: datetime,
+        existing: ReservationRequest | None = None,
+    ) -> Draft:
+        """Valida todas las reglas de §2 y devuelve los valores a persistir."""
+        service = Service(payload.service)
+        settings = self.settings
+        space = await self._resolve_space(payload)
+        external = actor.type == ActorType.GUEST
+        if external:
+            await self._check_external(service, space)
+        requester = self._requester_values(actor, payload, existing, now)
+
+        # Horario / rango y parámetros efectivos.
+        if isinstance(payload, LodgingRequestIn):
+            start_at, end_at = lodging_range(
+                payload.check_in_date,
+                payload.check_out_date,
+                await settings.get("lodging_checkin_time"),
+                await settings.get("lodging_checkout_time"),
+            )
+            min_advance = await settings.get("min_advance_minutes")
+            sla = await settings.get("response_sla_minutes")
+        else:
+            assert space is not None
+            start_at, end_at = payload.start_at, payload.end_at
+            open_time, close_time = await settings.hours(space)
+            validate_hourly_slot(start_at, end_at, open_time, close_time)
+            min_advance = await settings.effective(space, "min_advance_minutes")
+            sla = await settings.effective(space, "response_sla_minutes")
+        check_advance(start_at, now, min_advance)
+
+        # Capacidad.
+        attendees = getattr(payload, "attendees", None)
+        units = getattr(payload, "spaces_count", None) or getattr(payload, "rooms", None) or 1
+        if space is not None and space.capacity:
+            requested = attendees if service != Service.ESTACIONAMIENTO else units
+            if requested is not None and requested > space.capacity:
+                raise AppError(
+                    "CAPACITY_EXCEEDED",
+                    f"La capacidad máxima es {space.capacity}.",
+                    422,
+                    {"capacity": space.capacity},
+                )
+
+        # Tipo de actividad del mismo servicio.
+        activity = await self.session.get(ActivityType, payload.activity_type)
+        if activity is None or not activity.active or activity.service != service:
+            raise AppError(
+                "ACTIVITY_TYPE_INVALID",
+                "El tipo de actividad no es válido para este servicio.",
+                422,
+            )
+
+        org_unit_id = (
+            await self._active_org_unit(payload.org_unit_id) if payload.org_unit_id else None
+        )
+        if actor.user is not None:
+            org_unit_id = org_unit_id or actor.user.org_unit_id
+
+        await self._check_availability(service, space, start_at, end_at, units)
+
+        open_time = await settings.get("default_open_time")
+        close_time = await settings.get("default_close_time")
+        due = compute_response_due(
+            now, sla, open_time, close_time, await settings.get("sla_business_hours_only")
+        )
+        values: dict[str, Any] = {
+            "service": service,
+            **requester,
+            "org_unit_id": org_unit_id,
+            "responsible_name": getattr(payload, "responsible_name", None),
+            "activity_name": payload.activity_name.strip(),
+            "purpose": payload.purpose.strip(),
+            "activity_type": payload.activity_type,
+            "attendees": attendees,
+            "external_participation": getattr(payload, "external_participation", False),
+            "notes": payload.notes,
+            "requested_space_id": space.id if space else None,
+            "requested_units": units,
+            "start_at": start_at,
+            "end_at": end_at,
+            "submitted_at": now,
+            "response_due_at": due,
+        }
+        return Draft(values, getattr(payload, "guests", []), space)
+
+    async def _check_availability(
+        self, service: Service, space: Space | None, start: datetime, end: datetime, units: int
+    ) -> None:
+        av = self.availability
+        if service == Service.HOSPEDAJE:
+            free = await av.free_rooms(start, end)
+            if len(free) < units:
+                raise AppError(
+                    "SLOT_UNAVAILABLE",
+                    "No hay suficientes habitaciones libres en esas fechas.",
+                    409,
+                    {"free_rooms": len(free), "requested": units},
+                )
+            return
+        assert space is not None
+        if await av.blocks_overlapping(space.id, start, end):
+            raise AppError(
+                "SLOT_UNAVAILABLE",
+                "El espacio no está disponible en ese horario (bloqueado).",
+                409,
+                {"reason": "BLOCKED"},
+            )
+        if service == Service.ESTACIONAMIENTO:
+            free_units = await av.free_pool_units(space.id, start, end)
+            if free_units < units:
+                raise AppError(
+                    "SLOT_UNAVAILABLE",
+                    f"Solo hay {free_units} plazas libres en ese horario.",
+                    409,
+                    {"free_units": free_units, "requested": units},
+                )
+        elif await av.active_assignments(space.id, start, end):
+            raise AppError(
+                "SLOT_UNAVAILABLE",
+                "El espacio ya está reservado en ese horario.",
+                409,
+                {"reason": "RESERVED"},
+            )
+
+    # --- Acciones ---
+
+    async def _notify_staff_new(self, req: ReservationRequest, space: Space | None) -> None:
+        for to in await emails.active_emails(self.session, Role.REVISOR):
+            emails.queue_mail(self.session, to, "STAFF_NEW_REQUEST", req, space)
+
+    async def create(
+        self, actor: Actor, payload: RequestIn, now: datetime | None = None
+    ) -> ReservationRequest:
+        now = now or datetime.now(UTC)
+        draft = await self._build(actor, payload, now)
+        req = ReservationRequest(**draft.values, status=S.PENDIENTE)
+        self.session.add(req)
+        await self.session.flush()
+        self._add_guests(req.id, draft.guests)
+        self.workflow.add_event(
+            req, EventAction.CREATED, actor, from_status=None, to_status=S.PENDIENTE
+        )
+        link = None
+        if actor.type == ActorType.GUEST:
+            link = await self._create_tracking_link(req)
+        to = req.requester_email
+        if to:
+            emails.queue_mail(
+                self.session, str(to), "REQUEST_RECEIVED", req, draft.space, link=link
+            )
+        await self._notify_staff_new(req, draft.space)
+        await self.session.commit()
+        return req
+
+    def _add_guests(self, request_id: uuid.UUID, guests: list[Any]) -> None:
+        for g in guests:
+            self.session.add(
+                RequestGuest(
+                    request_id=request_id,
+                    full_name=g.full_name,
+                    doc_type=g.doc_type,
+                    doc_number=g.doc_number,
+                    organization=g.organization,
+                )
+            )
+
+    async def _tracking_expiry(self, req: ReservationRequest) -> datetime:
+        hours = await self.settings.get("personal_data_retention_hours")
+        return req.end_at + timedelta(hours=hours)
+
+    async def _create_tracking_link(self, req: ReservationRequest) -> str:
+        token = new_opaque_token()
+        self.session.add(
+            AuthToken(
+                purpose=TRACKING_PURPOSE,
+                token_hash=hash_token(token),
+                request_id=req.id,
+                email=req.requester_email,
+                expires_at=await self._tracking_expiry(req),
+            )
+        )
+        base = get_settings().frontend_base_url.rstrip("/")
+        return f"{base}/seguimiento/{req.code}?t={token}"
+
+    async def resubmit(
+        self, actor: Actor, req: ReservationRequest, payload: RequestIn, now: datetime | None = None
+    ) -> ReservationRequest:
+        """Reenvía una solicitud OBSERVADA con los datos corregidos (revalida §2)."""
+        now = now or datetime.now(UTC)
+        req = await self.workflow.lock(req.id)
+        self.workflow.ensure_allowed(req, "resubmit")
+        if payload.service != req.service:
+            raise AppError("SERVICE_MISMATCH", "No se puede cambiar el servicio solicitado.", 422)
+        draft = await self._build(actor, payload, now, existing=req)
+        for key, value in draft.values.items():
+            setattr(req, key, value)
+        await self.session.execute(delete(RequestGuest).where(RequestGuest.request_id == req.id))
+        self._add_guests(req.id, draft.guests)
+        await self.workflow.transition(req, "resubmit", actor, now=now)
+        await self.session.execute(
+            update(AuthToken)
+            .where(
+                AuthToken.request_id == req.id,
+                AuthToken.purpose == TRACKING_PURPOSE,
+                AuthToken.used_at.is_(None),
+            )
+            .values(expires_at=await self._tracking_expiry(req))
+        )
+        await self._notify_staff_new(req, draft.space)
+        await self.session.commit()
+        return req
+
+    async def cancel(
+        self, actor: Actor, req: ReservationRequest, reason: str, now: datetime | None = None
+    ) -> ReservationRequest:
+        now = now or datetime.now(UTC)
+        req = await self.workflow.lock(req.id)
+        self.workflow.ensure_allowed(req, "cancel")
+        space = (
+            await self.session.get(Space, req.requested_space_id)
+            if req.requested_space_id
+            else None
+        )
+        was_approved = req.status == S.APROBADA
+        if was_approved:
+            minutes = await self._cancel_min_minutes(space)
+            if now > req.start_at - timedelta(minutes=minutes):
+                raise AppError(
+                    "CANCEL_TOO_LATE",
+                    "Una reserva aprobada solo se puede cancelar con al menos "
+                    f"{advance_text(minutes)} de anticipación.",
+                    409,
+                    {"cancel_min_minutes": minutes},
+                )
+        await self.workflow.transition(req, "cancel", actor, reason, now=now)
+        extra = {"reason": req.cancel_reason}
+        if req.requester_email:
+            emails.queue_mail(
+                self.session, str(req.requester_email), "REQUEST_CANCELLED", req, space, **extra
+            )
+        if was_approved:
+            for to in await emails.active_emails(self.session, Role.REVISOR, Role.APROBADOR):
+                emails.queue_mail(self.session, to, "REQUEST_CANCELLED", req, space, **extra)
+        await self.session.commit()
+        return req
+
+    async def _cancel_min_minutes(self, space: Space | None) -> int:
+        if space is None:
+            return await self.settings.get("cancel_min_minutes")
+        return await self.settings.effective(space, "cancel_min_minutes")
+
+    # --- Consulta ---
+
+    @staticmethod
+    def _owned_where(actor: Actor):
+        if actor.type == ActorType.USER:
+            return (
+                ReservationRequest.requester_type == RequesterType.INTERNO,
+                ReservationRequest.user_id == actor.user_id,
+            )
+        return (
+            ReservationRequest.requester_type == RequesterType.EXTERNO,
+            ReservationRequest.requester_email == actor.email,
+        )
+
+    async def get_owned(self, actor: Actor, key: str) -> ReservationRequest:
+        """Solicitud propia por id (interno) o código (invitado); ajena o inexistente: 404."""
+        if actor.type == ActorType.USER:
+            try:
+                cond = ReservationRequest.id == uuid.UUID(key)
+            except ValueError:
+                raise NOT_FOUND from None
+        else:
+            cond = ReservationRequest.code == key
+        req = await self.session.scalar(
+            select(ReservationRequest).where(cond, *self._owned_where(actor))
+        )
+        if req is None:
+            raise NOT_FOUND
+        return req
+
+    async def get_by_tracking(
+        self, code: str, token: str, now: datetime | None = None
+    ) -> tuple[ReservationRequest, Actor]:
+        """Acceso por enlace: el token debe ser vigente y de esa solicitud; si no, 404."""
+        now = now or datetime.now(UTC)
+        req = await self.session.scalar(
+            select(ReservationRequest)
+            .join(AuthToken, AuthToken.request_id == ReservationRequest.id)
+            .where(
+                ReservationRequest.code == code,
+                AuthToken.purpose == TRACKING_PURPOSE,
+                AuthToken.token_hash == hash_token(token),
+                AuthToken.used_at.is_(None),
+                AuthToken.expires_at > now,
+            )
+        )
+        if req is None or not req.requester_email:
+            raise NOT_FOUND
+        return req, Actor.of_guest(str(req.requester_email))
+
+    async def list_owned(
+        self, actor: Actor, status: S | None, page: int, page_size: int
+    ) -> RequestPageOut:
+        conds = [*self._owned_where(actor)]
+        if status:
+            conds.append(ReservationRequest.status == status)
+        total = await self.session.scalar(
+            select(func.count()).select_from(ReservationRequest).where(*conds)
+        )
+        rows = list(
+            await self.session.scalars(
+                select(ReservationRequest)
+                .where(*conds)
+                .order_by(ReservationRequest.created_at.desc(), ReservationRequest.id)
+                .limit(page_size)
+                .offset((page - 1) * page_size)
+            )
+        )
+        spaces = await self._spaces({r.requested_space_id for r in rows if r.requested_space_id})
+        return RequestPageOut(
+            items=[self._summary(r, spaces.get(r.requested_space_id)) for r in rows],
+            total=total or 0,
+            page=page,
+            page_size=page_size,
+        )
+
+    async def _spaces(self, ids: set[uuid.UUID]) -> dict[uuid.UUID, Space]:
+        if not ids:
+            return {}
+        rows = await self.session.scalars(select(Space).where(Space.id.in_(ids)))
+        return {s.id: s for s in rows}
+
+    @staticmethod
+    def _space_ref(space: Space | None) -> SpaceRefOut | None:
+        return SpaceRefOut(id=space.id, code=space.code, name=space.name) if space else None
+
+    def _summary_fields(self, req: ReservationRequest, space: Space | None) -> dict[str, Any]:
+        lodging = req.service == Service.HOSPEDAJE
+        return {
+            "id": req.id,
+            "code": req.code,
+            "service": req.service,
+            "status": req.status,
+            "space": self._space_ref(space),
+            "start_at": req.start_at,
+            "end_at": req.end_at,
+            "check_in_date": to_lima(req.start_at).date() if lodging else None,
+            "check_out_date": to_lima(req.end_at).date() if lodging else None,
+            "requested_units": req.requested_units,
+            "activity_name": req.activity_name,
+            "submitted_at": req.submitted_at,
+            "response_due_at": req.response_due_at,
+            "created_at": req.created_at,
+        }
+
+    def _summary(self, req: ReservationRequest, space: Space | None) -> RequestSummaryOut:
+        return RequestSummaryOut(**self._summary_fields(req, space))
+
+    @staticmethod
+    def _actor_label(event: RequestEvent, req: ReservationRequest) -> str:
+        if event.actor_type == ActorType.SYSTEM:
+            return "Sistema"
+        if event.actor_type == ActorType.GUEST or event.actor_user_id == req.user_id:
+            return "Solicitante"
+        if event.action in (
+            EventAction.APPROVED,
+            EventAction.ASSIGNED,
+            EventAction.RESCHEDULED,
+        ) or (
+            event.action in (EventAction.REJECTED, EventAction.CANCELLED)
+            and event.from_status in (S.DERIVADA, S.APROBADA)
+        ):
+            return "DELYC"
+        return "Área de Gestión"
+
+    async def detail(
+        self, req: ReservationRequest, *, sensitive: bool = True, now: datetime | None = None
+    ) -> RequestDetailOut:
+        """Detalle para el solicitante; `sensitive=False` omite teléfono y documentos."""
+        now = now or datetime.now(UTC)
+        anon = req.anonymized_at is not None
+        hide = (lambda v: ANONYMIZED if v else None) if anon else (lambda v: v)
+        space = (
+            await self.session.get(Space, req.requested_space_id)
+            if req.requested_space_id
+            else None
+        )
+        activity = (
+            await self.session.get(ActivityType, req.activity_type) if req.activity_type else None
+        )
+        unit = await self.session.get(OrgUnit, req.org_unit_id) if req.org_unit_id else None
+        guests = await self.session.scalars(
+            select(RequestGuest)
+            .where(RequestGuest.request_id == req.id)
+            .order_by(RequestGuest.created_at)
+        )
+        assigned = (
+            await self.session.execute(
+                select(RequestAssignment, Space)
+                .join(Space, Space.id == RequestAssignment.space_id)
+                .where(
+                    RequestAssignment.request_id == req.id, RequestAssignment.released_at.is_(None)
+                )
+                .order_by(Space.sort_order, Space.code)
+            )
+        ).all()
+        events = await self.session.scalars(
+            select(RequestEvent).where(RequestEvent.request_id == req.id).order_by(RequestEvent.id)
+        )
+        can_cancel = not anon and req.status in CANCELLABLE
+        if can_cancel and req.status == S.APROBADA:
+            minutes = await self._cancel_min_minutes(space)
+            can_cancel = now <= req.start_at - timedelta(minutes=minutes)
+        return RequestDetailOut(
+            **self._summary_fields(req, space),
+            purpose=req.purpose,
+            activity_type=ActivityTypeRefOut(
+                code=activity.code, label=activity.label, priority=activity.priority
+            )
+            if activity
+            else None,
+            attendees=req.attendees,
+            external_participation=req.external_participation,
+            notes=None if anon else req.notes,
+            responsible_name=hide(req.responsible_name),
+            org_unit=OrgUnitRefOut(id=unit.id, code=unit.code, name=unit.name) if unit else None,
+            organization_name=hide(req.organization_name),
+            requester=RequesterOut(
+                type=req.requester_type,
+                name=ANONYMIZED if anon else req.requester_name,
+                email=hide(req.requester_email),
+                phone=hide(req.requester_phone) if sensitive else None,
+                doc_type=req.requester_doc_type if sensitive and not anon else None,
+                doc_number_masked=mask_doc(req.requester_doc_number)
+                if sensitive and not anon
+                else None,
+            ),
+            guests=[
+                GuestOut(
+                    full_name=hide(g.full_name),
+                    doc_type=g.doc_type if sensitive and not anon else None,
+                    doc_number_masked=mask_doc(g.doc_number) if sensitive and not anon else None,
+                    organization=hide(g.organization),
+                )
+                for g in guests
+            ],
+            assignments=[
+                AssignmentOut(
+                    space=SpaceRefOut(id=sp.id, code=sp.code, name=sp.name),
+                    units=a.units,
+                    start_at=a.start_at,
+                    end_at=a.end_at,
+                )
+                for a, sp in assigned
+            ],
+            events=[
+                EventOut(
+                    action=e.action,
+                    from_status=e.from_status,
+                    to_status=e.to_status,
+                    reason=e.reason,
+                    actor_label=self._actor_label(e, req),
+                    created_at=e.created_at,
+                )
+                for e in events
+            ],
+            decision_reason=req.decision_reason,
+            cancel_reason=req.cancel_reason,
+            anonymized=anon,
+            can_cancel=can_cancel,
+            can_resubmit=not anon and req.status == S.OBSERVADA,
+        )

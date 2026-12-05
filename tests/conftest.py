@@ -6,6 +6,7 @@ os.environ["ENVIRONMENT"] = "test"
 os.environ["JWT_SECRET"] = "secreto-solo-para-pruebas-0123456789abcdef"
 
 from collections.abc import AsyncIterator  # noqa: E402
+from pathlib import Path  # noqa: E402
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
@@ -47,15 +48,41 @@ def _reset_rate_limiter():
 
 DB_URL = "postgresql+asyncpg://postgres@localhost:5432/reservas_test"
 
+# Catálogo (parámetros, unidades, espacios, tipos de actividad): se restaura en cada prueba
+# re-ejecutando los seeds del repo DB, así ninguna prueba que lo modifique contamina a otra.
+SEED_DIR = Path(__file__).resolve().parents[2] / "DB" / "seed"
+CATALOG_SEEDS = (
+    "001_settings.sql",
+    "002_org_units.sql",
+    "003_spaces.sql",
+    "004_activity_types.sql",
+)
+_seed_sql: str | None = None
+
+
+def _catalog_sql() -> str:
+    global _seed_sql
+    if _seed_sql is None:
+        _seed_sql = "\n".join((SEED_DIR / name).read_text() for name in CATALOG_SEEDS)
+    return _seed_sql
+
 
 @pytest.fixture
 async def db():
     engine = create_async_engine(DB_URL)
     factory = async_sessionmaker(engine, expire_on_commit=False)
-    async with factory() as s:
-        await s.execute(text("TRUNCATE auth_tokens, email_outbox, user_roles, users CASCADE"))
+    async with engine.connect() as conn:
+        await conn.execute(
+            text(
+                "TRUNCATE auth_tokens, email_outbox, request_assignments, request_events, "
+                "request_guests, reservation_requests, space_blocks, app_settings, "
+                "user_roles, users, spaces, org_units, activity_types CASCADE"
+            )
+        )
+        raw = await conn.get_raw_connection()
+        await raw.driver_connection.execute(_catalog_sql())  # varias sentencias
         # Admin sembrado (pendiente de activar, sin contraseña).
-        await s.execute(
+        await conn.execute(
             text(
                 "WITH u AS (INSERT INTO users (email, full_name) "
                 "VALUES ('admin@senasa.gob.pe', 'Administrador') RETURNING id) "
@@ -63,6 +90,6 @@ async def db():
                 "SELECT id, r FROM u, unnest(ARRAY['ADMIN','SOLICITANTE']) r"
             )
         )
-        await s.commit()
+        await conn.commit()
     yield factory
     await engine.dispose()
