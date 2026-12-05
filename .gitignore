@@ -1,0 +1,10 @@
+# Configuración local de Claude Code (no se versiona)
+.claude/
+CLAUDE.md
+AGENTS.md
+# Python
+.venv/
+__pycache__/
+.env
+.pytest_cache/
+.ruff_cache/
