@@ -132,7 +132,14 @@ async def test_create_auditorium_ok(client, db):
 async def test_create_kitchen_and_dining(client, db):
     await as_user(client, db)
     for svc in ("COCINA", "COMEDOR"):
-        r = await post(client, hours_body(svc, activity_type=await a_type(db, svc)))
+        r = await post(
+            client,
+            hours_body(
+                svc,
+                activity_type=await a_type(db, svc),
+                space_ids=[str(await space_id(db, "COC" if svc == "COCINA" else "COM"))],
+            ),
+        )
         assert r.status_code == 201, r.text
         assert r.json()["service"] == svc
 
@@ -373,7 +380,14 @@ async def test_tracking_token_expired(client, db):
 
 async def test_external_not_allowed_and_consent(client, db):
     as_guest(client)
-    body = hours_body("COCINA", activity_type=await a_type(db, "COCINA")) | EXTERNAL
+    body = (
+        hours_body(
+            "COCINA",
+            activity_type=await a_type(db, "COCINA"),
+            space_ids=[str(await space_id(db, "COC"))],
+        )
+        | EXTERNAL
+    )
     r = await post(client, body, "/api/guest/requests")
     assert r.status_code == 403 and r.json()["error"]["code"] == "EXTERNAL_NOT_ALLOWED"
     no_consent = await auditorium_body(db) | {"requester": EXTERNAL["requester"]}
@@ -402,6 +416,15 @@ async def test_guest_list_and_get_only_own(client, db):
     as_guest(client)
     assert (await client.get("/api/guest/requests")).json()["total"] == 1
     assert (await client.get(f"/api/guest/requests/{mine['code']}")).status_code == 200
+
+
+async def test_guest_list_most_recent_first(client, db):
+    as_guest(client)
+    first = (await post(client, await auditorium_body(db) | EXTERNAL, "/api/guest/requests")).json()
+    body = await auditorium_body(db, start_at=at(14), end_at=at(15)) | EXTERNAL
+    second = (await post(client, body, "/api/guest/requests")).json()
+    items = (await client.get("/api/guest/requests")).json()["items"]
+    assert [i["id"] for i in items] == [second["id"], first["id"]]
 
 
 async def test_external_lodging_ok(client, db):

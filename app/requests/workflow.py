@@ -60,7 +60,12 @@ TRANSITIONS: dict[str, Transition] = {
     ),
     "resubmit": Transition(EventAction.RESUBMITTED, S.PENDIENTE, {S.OBSERVADA: _REQ}),
     "forward": Transition(EventAction.FORWARDED, S.DERIVADA, {S.EN_REVISION: Role.REVISOR}),
-    "approve": Transition(EventAction.APPROVED, S.APROBADA, {S.DERIVADA: Role.APROBADOR}),
+    # Desde PENDIENTE/EN_REVISION solo ADMIN: aprobación directa, sin derivar.
+    "approve": Transition(
+        EventAction.APPROVED,
+        S.APROBADA,
+        {S.PENDIENTE: Role.ADMIN, S.EN_REVISION: Role.ADMIN, S.DERIVADA: Role.APROBADOR},
+    ),
     "reject": Transition(
         EventAction.REJECTED,
         S.RECHAZADA,
@@ -83,6 +88,11 @@ TRANSITIONS: dict[str, Transition] = {
         EventAction.RESCHEDULED, S.APROBADA, {S.APROBADA: Role.APROBADOR}, reason_required=True
     ),
 }
+
+
+def role_permits(required: Role | None, roles: set[str]) -> bool:
+    """El rol exigido, o ADMIN (superusuario del flujo), permite la acción del personal."""
+    return required is not None and (str(required) in roles or str(Role.ADMIN) in roles)
 
 
 class RequestWorkflow:

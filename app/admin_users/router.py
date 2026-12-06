@@ -38,16 +38,16 @@ async def list_users(
 
 @router.patch("/{user_id}", status_code=200, response_model=UserAdminOut)
 async def update_user(
-    user_id: uuid.UUID, data: UserAdminUpdateIn, session: Session, admin: Admin
+    user_id: uuid.UUID, data: UserAdminUpdateIn, session: Session, admin: Admin, request: Request
 ) -> UserAdminOut:
-    return await service.update_user(session, admin.id, user_id, data)
+    return await service.update_user(session, admin.id, user_id, data, request)
 
 
 @router.put("/{user_id}/roles", status_code=200, response_model=UserAdminOut)
 async def set_roles(
-    user_id: uuid.UUID, data: UserRolesIn, session: Session, admin: Admin
+    user_id: uuid.UUID, data: UserRolesIn, session: Session, admin: Admin, request: Request
 ) -> UserAdminOut:
-    return await service.set_roles(session, admin.id, user_id, list(data.roles))
+    return await service.set_roles(session, admin.id, user_id, list(data.roles), request)
 
 
 @router.post("/{user_id}/activation-link", status_code=204)

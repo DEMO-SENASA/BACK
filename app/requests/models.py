@@ -103,3 +103,31 @@ class RequestEvent(Base):
     # `metadata` está reservado por SQLAlchemy: el atributo se llama `meta`.
     meta: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class RequestItem(Base):
+    """Espacio (y unidades) que pide una solicitud por horas; comparten el rango de la solicitud."""
+
+    __tablename__ = "request_items"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("reservation_requests.id", ondelete="CASCADE")
+    )
+    space_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("spaces.id"))
+    units: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class RequestVehicle(Base):
+    """Vehículo declarado para el estacionamiento (se anonimiza como los huéspedes)."""
+
+    __tablename__ = "request_vehicles"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("reservation_requests.id", ondelete="CASCADE")
+    )
+    plate: Mapped[str | None] = mapped_column(Text)
+    description: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

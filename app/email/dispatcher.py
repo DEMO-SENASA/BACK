@@ -17,6 +17,16 @@ STUCK_AFTER = timedelta(minutes=10)
 ERROR_MAX = 500
 
 
+def _mark_sending(rows) -> list[tuple]:
+    claimed = []
+    for row in rows:
+        row.status = "SENDING"
+        claimed.append(
+            (row.id, str(row.to_email), row.subject, row.body_html or "", row.body_text or "")
+        )
+    return claimed
+
+
 async def _claim(session: AsyncSession, batch: int) -> list[tuple]:
     """Marca como SENDING un lote vencido (y rescata los SENDING atascados)."""
     await session.execute(
@@ -37,12 +47,25 @@ async def _claim(session: AsyncSession, batch: int) -> list[tuple]:
             .with_for_update(skip_locked=True)
         )
     ).all()
-    claimed = []
-    for row in rows:
-        row.status = "SENDING"
-        claimed.append(
-            (row.id, str(row.to_email), row.subject, row.body_html or "", row.body_text or "")
+    claimed = _mark_sending(rows)
+    await session.commit()
+    return claimed
+
+
+async def _claim_ids(session: AsyncSession, ids: list) -> list[tuple]:
+    """Reclama por id solo filas PENDING (las que ya tomó otro despachador se omiten)."""
+    rows = (
+        await session.scalars(
+            select(EmailOutbox)
+            .where(
+                EmailOutbox.id.in_(ids),
+                EmailOutbox.status == "PENDING",
+                EmailOutbox.purged_at.is_(None),
+            )
+            .with_for_update(skip_locked=True)
         )
+    ).all()
+    claimed = _mark_sending(rows)
     await session.commit()
     return claimed
 
@@ -74,12 +97,10 @@ async def _mark_failed(session: AsyncSession, row_id, error: str) -> None:
     )
 
 
-async def dispatch_due(
-    session_factory: async_sessionmaker[AsyncSession], sender: EmailSender, batch: int = 20
+async def _send_claimed(
+    session_factory: async_sessionmaker[AsyncSession], sender: EmailSender, claimed: list[tuple]
 ) -> int:
-    """Envía los correos vencidos; devuelve cuántos se enviaron con éxito."""
-    async with session_factory() as session:
-        claimed = await _claim(session, batch)
+    """Envía fuera de la transacción y registra el resultado de cada correo."""
     sent = 0
     for row_id, to, subject, html, body in claimed:
         try:
@@ -96,3 +117,21 @@ async def dispatch_due(
                 logger.warning("Falló un envío de correo (%s)", error.split(":")[0])
             await session.commit()
     return sent
+
+
+async def dispatch_due(
+    session_factory: async_sessionmaker[AsyncSession], sender: EmailSender, batch: int = 20
+) -> int:
+    """Envía los correos vencidos; devuelve cuántos se enviaron con éxito."""
+    async with session_factory() as session:
+        claimed = await _claim(session, batch)
+    return await _send_claimed(session_factory, sender, claimed)
+
+
+async def dispatch_ids(
+    session_factory: async_sessionmaker[AsyncSession], sender: EmailSender, ids: list
+) -> int:
+    """Envío inmediato de los correos encolados en una petición; si falla, queda para el bucle."""
+    async with session_factory() as session:
+        claimed = await _claim_ids(session, ids)
+    return await _send_claimed(session_factory, sender, claimed)

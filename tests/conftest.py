@@ -33,7 +33,11 @@ async def client(make_app) -> AsyncIterator[httpx.AsyncClient]:
     app = make_app()
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"Origin": "http://localhost:5173"},
+        ) as c:
             yield c
 
 

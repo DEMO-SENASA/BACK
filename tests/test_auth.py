@@ -239,7 +239,9 @@ async def test_require_roles(make_app, db):
     await make_user(db, email="root@senasa.gob.pe", roles=("ADMIN",))
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers={"Origin": "http://localhost:5173"}
+        ) as c:
             await login(c)
             r = await c.get("/api/_admin")
             assert r.status_code == 403 and r.json()["error"]["code"] == "FORBIDDEN"

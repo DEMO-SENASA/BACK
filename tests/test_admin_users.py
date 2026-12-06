@@ -75,7 +75,9 @@ async def test_disabled_user_loses_session(client, db, make_app):
     app = make_app()
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as admin:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers={"Origin": "http://localhost:5173"}
+        ) as admin:
             await make_user(db, "boss@senasa.gob.pe", roles=("SOLICITANTE", "ADMIN"))
             await login(admin, "boss@senasa.gob.pe")
             r = await admin.patch(f"{BASE}/{other}", json={"status": "DISABLED"})

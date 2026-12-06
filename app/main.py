@@ -6,13 +6,17 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.admin_users.router import router as admin_users_router
+from app.audit.router import router as audit_router
 from app.auth.router import org_units_router
 from app.auth.router import router as auth_router
+from app.core.body_limit import BodyLimitMiddleware
 from app.core.config import Settings, get_settings
 from app.core.csrf import CsrfOriginMiddleware
 from app.core.db import create_engine, create_session_factory
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging
+from app.core.security_headers import SecurityHeadersMiddleware
+from app.email.immediate import ImmediateEmailMiddleware, wait_pending
 from app.email.sender import build_sender
 from app.guest.router import router as guest_router
 from app.health.router import router as health_router
@@ -27,6 +31,7 @@ from app.spaces.admin_router import blocks_router, spaces_router
 from app.spaces.router import router as catalog_router
 from app.staff.router import calendar_router as staff_calendar_router
 from app.staff.router import router as staff_requests_router
+from app.vehicles.router import router as vehicles_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -52,19 +57,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if app.state.jobs_task is not None:
             app.state.jobs_task.cancel()
             await asyncio.gather(app.state.jobs_task, return_exceptions=True)
+        await wait_pending()
         await engine.dispose()
 
-    app = FastAPI(title="ReservaEspacios SENASA API", lifespan=lifespan)
+    docs = settings.docs_enabled
+    app = FastAPI(
+        title="ReservaEspacios SENASA API",
+        lifespan=lifespan,
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
+    )
     app.state.settings = settings
 
-    app.add_middleware(CsrfOriginMiddleware, allowed_origins=settings.cors_origins)
+    app.add_middleware(ImmediateEmailMiddleware)
+    app.add_middleware(CsrfOriginMiddleware, allowed_origins=settings.allowed_origins)
     app.add_middleware(
-        CORSMiddleware,
-        allow_origins=settings.cors_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        BodyLimitMiddleware,
+        max_body_bytes=settings.max_body_bytes,
+        path_limits={"/api/vehicles/import": settings.max_upload_bytes},
     )
+    if settings.allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.allowed_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Content-Type", "Accept"],
+        )
+    app.add_middleware(SecurityHeadersMiddleware, hsts=settings.environment == "production")
     register_error_handlers(app)
 
     # Módulos futuros: app/<modulo>/{router,schemas,service,models}.py
@@ -84,6 +105,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(staff_requests_router, prefix="/api")
     app.include_router(staff_calendar_router, prefix="/api")
     app.include_router(jobs_router, prefix="/api")
+    app.include_router(vehicles_router, prefix="/api")
+    app.include_router(audit_router, prefix="/api")
     return app
 
 

@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.audit import service as audit
 from app.auth.models import AuthToken, OrgUnit, User, UserRole
 from app.auth.schemas import MeOut, OrgUnitOut, RegisterIn
 from app.core.config import Settings
@@ -16,7 +17,7 @@ from app.core.security import (
     new_opaque_token,
     verify_password,
 )
-from app.email.outbox import enqueue_email
+from app.email.outbox import enqueue_email, mask_email
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +234,30 @@ async def reset_password(session: AsyncSession, token_raw: str, password: str) -
             AuthToken.used_at.is_(None),
         )
         .values(used_at=_now())
+    )
+    await session.commit()
+
+
+async def create_admin(session: AsyncSession, email: str, full_name: str) -> None:
+    """Para la CLI: crea un usuario ADMIN+SOLICITANTE pendiente de activar (sin contraseña)."""
+    email = email.strip().lower()
+    if await get_user_by_email(session, email) is not None:
+        raise AppError("USER_EXISTS", "Ya existe un usuario con ese correo.", 409)
+    user = User(email=email, full_name=full_name.strip())
+    session.add(user)
+    await session.flush()
+    session.add_all([UserRole(user_id=user.id, role=r) for r in ("ADMIN", "SOLICITANTE")])
+    # Actor «sistema»: la CLI no tiene sesión de usuario.
+    await audit.record(
+        session,
+        None,
+        "USER_CREATED",
+        "user",
+        user.id,
+        {
+            "email": {"from": None, "to": mask_email(email)},
+            "roles": {"from": None, "to": ["ADMIN", "SOLICITANTE"]},
+        },
     )
     await session.commit()
 

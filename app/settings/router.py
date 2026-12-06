@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.deps import require_roles
@@ -26,7 +26,7 @@ async def list_settings(session: Session) -> list[SettingOut]:
 
 @router.put("/{key}", status_code=200, response_model=SettingOut)
 async def update_setting(
-    key: str, data: SettingUpdateIn, session: Session, admin: Admin
+    key: str, data: SettingUpdateIn, session: Session, admin: Admin, request: Request
 ) -> SettingOut:
-    setting = await SettingsService(session).update(key, data.value, admin.id)
+    setting = await SettingsService(session).update(key, data.value, admin.id, request)
     return SettingOut.model_validate(setting)

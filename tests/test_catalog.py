@@ -28,7 +28,7 @@ async def test_spaces_catalog(client, db):
     assert aud["min_advance_minutes"] == 1440
     assert not {"created_at", "updated_at", "active"} & aud.keys()
     ext = (await client.get("/api/spaces", params={"for": "external"})).json()
-    assert {i["code"] for i in ext} >= {"AUD", "EST", "HAB-201"}
+    assert {i["code"] for i in ext} >= {"AUD", "HAB-201"} and "EST" not in {i["code"] for i in ext}
     assert not {"COC", "COM"} & {i["code"] for i in ext}
     internal = (await client.get("/api/spaces", params={"for": "internal"})).json()
     assert len(internal) == 20

@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.deps import require_roles
@@ -31,6 +31,7 @@ blocks_router = APIRouter(
 
 Session = Annotated[AsyncSession, Depends(get_session)]
 Staff = Annotated[User, Depends(require_roles("REVISOR", "ADMIN"))]
+Admin = Annotated[User, Depends(require_roles("ADMIN"))]
 
 
 @spaces_router.get("", status_code=200, response_model=list[SpaceAdminOut])
@@ -39,8 +40,11 @@ async def list_spaces(session: Session) -> list[SpaceAdminOut]:
 
 
 @spaces_router.patch("/{space_id}", status_code=200, response_model=SpaceAdminOut)
-async def update_space(space_id: uuid.UUID, data: SpaceUpdateIn, session: Session) -> SpaceAdminOut:
-    return SpaceAdminOut.model_validate(await service.update_space(session, space_id, data))
+async def update_space(
+    space_id: uuid.UUID, data: SpaceUpdateIn, session: Session, admin: Admin, request: Request
+) -> SpaceAdminOut:
+    space = await service.update_space(session, space_id, data, admin, request)
+    return SpaceAdminOut.model_validate(space)
 
 
 @blocks_router.get("", status_code=200, response_model=list[BlockOut])
@@ -55,18 +59,22 @@ async def list_blocks(
 
 
 @blocks_router.post("", status_code=201, response_model=BlockResultOut)
-async def create_block(data: BlockIn, session: Session, user: Staff) -> BlockResultOut:
-    return await service.create_block(session, data, user)
+async def create_block(
+    data: BlockIn, session: Session, user: Staff, request: Request
+) -> BlockResultOut:
+    return await service.create_block(session, data, user, request)
 
 
 @blocks_router.patch("/{block_id}", status_code=200, response_model=BlockResultOut)
 async def update_block(
-    block_id: uuid.UUID, data: BlockUpdateIn, session: Session
+    block_id: uuid.UUID, data: BlockUpdateIn, session: Session, user: Staff, request: Request
 ) -> BlockResultOut:
-    return await service.update_block(session, block_id, data)
+    return await service.update_block(session, block_id, data, user, request)
 
 
 @blocks_router.delete("/{block_id}", status_code=204)
-async def delete_block(block_id: uuid.UUID, session: Session) -> Response:
-    await service.delete_block(session, block_id)
+async def delete_block(
+    block_id: uuid.UUID, session: Session, user: Staff, request: Request
+) -> Response:
+    await service.delete_block(session, block_id, user, request)
     return Response(status_code=204)

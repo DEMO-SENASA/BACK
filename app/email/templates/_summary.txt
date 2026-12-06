@@ -2,7 +2,8 @@ Código: {{ code }}
 Servicio: {{ service }}
 {{ space_label|default("Espacio") }}: {{ space }}
 Fecha y horario: {{ when }}
-{% if old_when %}Fechas anteriores: {{ old_when }}
+{% if vehicles %}Vehículos: {{ vehicles }}
+{% endif %}{% if old_when %}Fechas anteriores: {{ old_when }}
 {% endif %}{% if assigned %}Asignado: {{ assigned }}
 {% endif %}{% if status %}Estado: {{ status }}
 {% endif %}{% if due_when %}Plazo de respuesta: {{ due_when }}

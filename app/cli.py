@@ -1,4 +1,4 @@
-"""CLI: `activation-link`, `anonymize`, `run-jobs` y `worker` (uv run python -m app.cli)."""
+"""CLI de operación: `activation-link`, `create-admin`, `anonymize`, `run-jobs`, `worker`."""
 
 import argparse
 import asyncio
@@ -15,6 +15,17 @@ async def _activation_link(email: str) -> str:
     engine = create_engine(settings.database_url)
     try:
         async with create_session_factory(engine)() as session:
+            return await service.create_activation_link(session, settings, email)
+    finally:
+        await engine.dispose()
+
+
+async def _create_admin(email: str, name: str) -> str:
+    settings = get_settings()
+    engine = create_engine(settings.database_url)
+    try:
+        async with create_session_factory(engine)() as session:
+            await service.create_admin(session, email, name)
             return await service.create_activation_link(session, settings, email)
     finally:
         await engine.dispose()
@@ -64,6 +75,9 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     link = sub.add_parser("activation-link", help="Genera un enlace de activación (24 h).")
     link.add_argument("email")
+    admin = sub.add_parser("create-admin", help="Crea el primer ADMIN (pendiente de activar).")
+    admin.add_argument("--email", required=True)
+    admin.add_argument("--name", required=True)
     sub.add_parser("anonymize", help="Anonimiza datos personales vencidos (retención).")
     sub.add_parser("run-jobs", help="Ejecuta una vez las tareas periódicas y el envío de correos.")
     sub.add_parser("worker", help="Bucle de tareas periódicas (proceso aparte).")
@@ -78,6 +92,8 @@ def main(argv: list[str] | None = None) -> int:
                 asyncio.run(_worker())
             except KeyboardInterrupt:
                 pass
+        elif args.command == "create-admin":
+            print(asyncio.run(_create_admin(args.email, args.name)))
         else:
             print(asyncio.run(_activation_link(args.email)))
     except AppError as exc:

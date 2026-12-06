@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +44,7 @@ async def list_requests(
     requester_type: RequesterType | None = None,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    sort: Literal["recent", "due"] = "recent",
 ):
     return await StaffService(session).list_requests(
         statuses=status,
@@ -56,6 +57,7 @@ async def list_requests(
         requester_type=requester_type,
         page=page,
         page_size=page_size,
+        sort=sort,
     )
 
 

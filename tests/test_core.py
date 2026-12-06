@@ -15,7 +15,9 @@ async def test_health_db_caida(make_app):
     app = make_app(database_url="postgresql+asyncpg://postgres@localhost:1/inexistente")
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers={"Origin": "http://localhost:5173"}
+        ) as c:
             r = await c.get("/api/health")
     assert r.status_code == 503
     assert r.json() == {"status": "degraded", "database": "error"}
@@ -45,7 +47,9 @@ def _app_con_rutas(make_app) -> FastAPI:
 
 async def _cliente(app):
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
-    return httpx.AsyncClient(transport=transport, base_url="http://test")
+    return httpx.AsyncClient(
+        transport=transport, base_url="http://test", headers={"Origin": "http://localhost:5173"}
+    )
 
 
 async def test_app_error(make_app):

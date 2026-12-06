@@ -1,10 +1,12 @@
 import uuid
 from datetime import datetime, time
 
+from fastapi import Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.audit import service as audit
 from app.auth.models import User
 from app.core.dberrors import CHECK_VIOLATION, pg_sqlstate
 from app.core.errors import AppError
@@ -75,7 +77,13 @@ def _space_invalid(code: str, message: str) -> AppError:
     return AppError(code, message, 422)
 
 
-async def update_space(session: AsyncSession, space_id: uuid.UUID, data: SpaceUpdateIn) -> Space:
+async def update_space(
+    session: AsyncSession,
+    space_id: uuid.UUID,
+    data: SpaceUpdateIn,
+    actor: User | None = None,
+    request: Request | None = None,
+) -> Space:
     space = await session.get(Space, space_id)
     if space is None:
         raise AppError("SPACE_NOT_FOUND", "El espacio no existe.", 404)
@@ -107,6 +115,15 @@ async def update_space(session: AsyncSession, space_id: uuid.UUID, data: SpaceUp
             "SPACE_HOURS_INVALID", "La hora de apertura debe ser anterior a la de cierre."
         )
 
+    await audit.record(
+        session,
+        actor,
+        "SPACE_UPDATED",
+        "space",
+        space.id,
+        audit.diff({f: getattr(space, f) for f in changes}, changes),
+        request,
+    )
     for field, value in changes.items():
         setattr(space, field, value)
     try:
@@ -179,10 +196,26 @@ async def list_blocks(
     return list(await session.scalars(stmt))
 
 
-async def create_block(session: AsyncSession, data: BlockIn, user: User) -> BlockResultOut:
+_BLOCK_FIELDS = ("space_id", "start_at", "end_at", "reason")
+
+
+def _block_snapshot(block: SpaceBlock | None) -> dict:
+    return {f: getattr(block, f) for f in _BLOCK_FIELDS} if block else {}
+
+
+def _block_changes(before: SpaceBlock | None, after: SpaceBlock | None) -> dict:
+    """Alta: todo `from: null`; baja: todo `to: null`; edición: solo lo que cambia."""
+    old, new = _block_snapshot(before), _block_snapshot(after)
+    return audit.diff(old, new) if after else audit.diff(old, dict.fromkeys(old))
+
+
+async def create_block(
+    session: AsyncSession, data: BlockIn, user: User, request: Request | None = None
+) -> BlockResultOut:
     _check_block_range(data.start_at, data.end_at)
     await _ensure_space(session, data.space_id)
     block = SpaceBlock(
+        id=uuid.uuid4(),
         space_id=data.space_id,
         start_at=data.start_at,
         end_at=data.end_at,
@@ -190,6 +223,9 @@ async def create_block(session: AsyncSession, data: BlockIn, user: User) -> Bloc
         created_by=user.id,
     )
     session.add(block)
+    await audit.record(
+        session, user, "BLOCK_CREATED", "block", block.id, _block_changes(None, block), request
+    )
     await session.commit()
     await session.refresh(block)
     return await _result(session, block)
@@ -203,7 +239,11 @@ async def _get_block(session: AsyncSession, block_id: uuid.UUID) -> SpaceBlock:
 
 
 async def update_block(
-    session: AsyncSession, block_id: uuid.UUID, data: BlockUpdateIn
+    session: AsyncSession,
+    block_id: uuid.UUID,
+    data: BlockUpdateIn,
+    actor: User | None = None,
+    request: Request | None = None,
 ) -> BlockResultOut:
     block = await _get_block(session, block_id)
     changes = data.model_dump(exclude_unset=True)
@@ -213,14 +253,32 @@ async def update_block(
     _check_block_range(changes.get("start_at", block.start_at), changes.get("end_at", block.end_at))
     if "space_id" in changes:
         await _ensure_space(session, changes["space_id"])
+    before = _block_snapshot(block)
     for field, value in changes.items():
         setattr(block, field, value.strip() if field == "reason" else value)
+    await audit.record(
+        session,
+        actor,
+        "BLOCK_UPDATED",
+        "block",
+        block.id,
+        audit.diff(before, _block_snapshot(block)),
+        request,
+    )
     await session.commit()
     await session.refresh(block)
     return await _result(session, block)
 
 
-async def delete_block(session: AsyncSession, block_id: uuid.UUID) -> None:
+async def delete_block(
+    session: AsyncSession,
+    block_id: uuid.UUID,
+    actor: User | None = None,
+    request: Request | None = None,
+) -> None:
     block = await _get_block(session, block_id)
+    await audit.record(
+        session, actor, "BLOCK_DELETED", "block", block.id, _block_changes(block, None), request
+    )
     await session.delete(block)
     await session.commit()

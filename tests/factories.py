@@ -5,7 +5,7 @@ from datetime import datetime
 
 from sqlalchemy import text
 
-from app.requests.models import ReservationRequest
+from app.requests.models import RequestItem, ReservationRequest
 from app.spaces.models import RequestAssignment, Space, SpaceBlock
 from tests.test_auth import make_user  # noqa: F401  (reexport: usuario interno con roles)
 
@@ -51,6 +51,9 @@ async def make_request(
             response_due_at=due_at,
         )
         s.add(req)
+        await s.flush()
+        if sid:  # ítem principal, como al crear por la API
+            s.add(RequestItem(request_id=req.id, space_id=sid, units=units))
         await s.commit()
         return req.id, req.code
 

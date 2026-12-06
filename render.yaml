@@ -1,0 +1,41 @@
+# Blueprint de Render: crea el servicio web de la API (BD en Neon, FRONT en Vercel).
+services:
+  - type: web
+    name: reservas-api
+    runtime: python
+    plan: free
+    # El plan gratuito solo ofrece algunas regiones; oregon/ohio/virginia son las más cercanas a Perú
+    # en la práctica (virginia, la más próxima por red). Cambiar según disponibilidad en tu cuenta.
+    region: virginia
+    buildCommand: pip install uv && uv sync --frozen --no-dev
+    startCommand: uv run uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: PYTHON_VERSION # versión completa exigida por Render; alineada con .python-version
+        value: 3.13.5
+      - key: ENVIRONMENT
+        value: production
+      - key: EMAIL_PROVIDER
+        value: resend
+      # Vercel -> Render: valor inicial 1 (Render antepone la IP real del cliente a lo que envía Vercel).
+      # Medirlo: hacer una petición real y comparar X-Forwarded-For con la IP propia; ajustar hasta que
+      # el límite de intentos use la IP del cliente y no la del proxy.
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
+      - key: DATABASE_URL # URL de Neon (postgresql://...?sslmode=require); la API la normaliza
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JOBS_TOKEN # el mismo valor va en el secret JOBS_TOKEN de GitHub Actions
+        generateValue: true
+      - key: FRONT_ORIGIN # https://<app>.vercel.app
+        sync: false
+      - key: FRONTEND_BASE_URL # enlaces de los correos, https://<app>.vercel.app
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM # p. ej. SENASA Reservas <reservas@dominio-verificado>
+        sync: false
+      - key: JOBS_IN_PROCESS # las tareas las dispara GitHub Actions
+        value: "false"

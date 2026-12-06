@@ -1,9 +1,11 @@
 import uuid
 
+from fastapi import Request
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.admin_users.schemas import UserAdminOut, UserAdminUpdateIn, UserPageOut
+from app.audit import service as audit
 from app.auth import service as auth_service
 from app.auth.models import OrgUnit, User, UserRole
 from app.auth.schemas import OrgUnitOut
@@ -84,10 +86,17 @@ def _has_admin(user: User) -> bool:
 
 
 async def update_user(
-    session: AsyncSession, actor_id: uuid.UUID, user_id: uuid.UUID, data: UserAdminUpdateIn
+    session: AsyncSession,
+    actor_id: uuid.UUID,
+    user_id: uuid.UUID,
+    data: UserAdminUpdateIn,
+    request: Request | None = None,
 ) -> UserAdminOut:
     user = await _get(session, user_id)
     fields = data.model_fields_set
+    old_status = user.status
+    old = {"org_unit_id": user.org_unit_id, "position": user.position}
+    old_phone = user.phone
 
     if data.status is not None and data.status != user.status:
         if data.status == "DISABLED":
@@ -115,12 +124,25 @@ async def update_user(
     await session.flush()
     await session.refresh(user)
     out = to_out(user)
+    if user.status != old_status:
+        action = "USER_DEACTIVATED" if user.status == "DISABLED" else "USER_ACTIVATED"
+        status_change = audit.diff({"status": old_status}, {"status": user.status})
+        await audit.record(session, actor_id, action, "user", user.id, status_change, request)
+    # El teléfono es dato personal: solo se registra que cambió, no su valor.
+    profile = audit.diff(old, {"org_unit_id": user.org_unit_id, "position": user.position})
+    if user.phone != old_phone:
+        profile["phone"] = {"changed": True}
+    await audit.record(session, actor_id, "USER_UPDATED", "user", user.id, profile, request)
     await session.commit()
     return out
 
 
 async def set_roles(
-    session: AsyncSession, actor_id: uuid.UUID, user_id: uuid.UUID, roles: list[str]
+    session: AsyncSession,
+    actor_id: uuid.UUID,
+    user_id: uuid.UUID,
+    roles: list[str],
+    request: Request | None = None,
 ) -> UserAdminOut:
     user = await _get(session, user_id)
     wanted = set(roles) | {"SOLICITANTE"}
@@ -143,6 +165,8 @@ async def set_roles(
     await session.flush()
     await session.refresh(user, attribute_names=["roles"])
     out = to_out(user)
+    changes = audit.diff({"roles": sorted(current)}, {"roles": sorted(wanted)})
+    await audit.record(session, actor_id, "USER_ROLES_CHANGED", "user", user.id, changes, request)
     await session.commit()
     return out
 

@@ -104,11 +104,11 @@ async def test_role_required_per_action(client, db):
     assert await status_of(db, der) == "DERIVADA"
 
 
-async def test_admin_alone_cannot_act(client, db):
+async def test_admin_acts_as_superuser(client, db):
     rid, _ = await derived(db, status="PENDIENTE")
     await staff(client, db, "adm@senasa.gob.pe", "ADMIN")
     assert (await client.get(BASE)).status_code == 200
-    assert (await act(client, rid, "start-review")).status_code == 403
+    assert (await act(client, rid, "start-review")).status_code == 200
 
 
 async def test_self_review_not_allowed(client, db):
@@ -419,7 +419,10 @@ async def test_list_order_filters_and_overdue(client, db):
         db, uid, "AUD", dt(13), dt(14), status="APROBADA", due_at=now - timedelta(days=1)
     )
     await staff(client, db, "rev@senasa.gob.pe", "REVISOR")
+    # por defecto: la más reciente primero (orden de creación inverso)
     r = await client.get(BASE)
+    assert [i["id"] for i in r.json()["items"]] == [str(x) for x in (old, nodue, far, soon, late)]
+    r = await client.get(BASE, params={"sort": "due"})
     items = r.json()["items"]
     ids = [i["id"] for i in items]
     assert ids == [str(x) for x in (late, old, soon, far, nodue)]

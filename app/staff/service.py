@@ -16,9 +16,9 @@ from app.domain.enums import EventAction, RequesterType, Role, Service
 from app.domain.enums import RequestStatus as S
 from app.domain.timeutils import lodging_range, to_lima, validate_hourly_slot
 from app.requests import emails
-from app.requests.models import RequestEvent, RequestGuest, ReservationRequest
+from app.requests.models import RequestEvent, RequestGuest, RequestItem, ReservationRequest
 from app.requests.service import RequestService
-from app.requests.workflow import TRANSITIONS, Actor
+from app.requests.workflow import TRANSITIONS, Actor, role_permits
 from app.spaces.availability import MAX_RANGE_DAYS, overlaps
 from app.spaces.models import ActivityType, RequestAssignment, Space, SpaceBlock
 from app.staff.schemas import (
@@ -39,6 +39,22 @@ from app.staff.schemas import (
     StaffRequestItemOut,
     StaffRequestPageOut,
 )
+
+
+def _has_item(**conds):
+    """EXISTS: la solicitud tiene un ítem cuyo espacio cumple las condiciones."""
+    where = [RequestItem.request_id == ReservationRequest.id]
+    if "space_id" in conds:
+        where.append(RequestItem.space_id == conds["space_id"])
+    if "service" in conds:
+        return (
+            select(RequestItem.id)
+            .join(Space, Space.id == RequestItem.space_id)
+            .where(*where, Space.service == conds["service"])
+            .exists()
+        )
+    return select(RequestItem.id).where(*where).exists()
+
 
 ACTIONS = ("start-review", "observe", "forward", "approve", "reject", "cancel", "reschedule")
 OPEN = (S.PENDIENTE, S.EN_REVISION, S.OBSERVADA, S.DERIVADA)  # no finales y sin asignación
@@ -98,6 +114,7 @@ class StaffService:
         requester_type: RequesterType | None,
         page: int,
         page_size: int,
+        sort: str = "recent",
         now: datetime | None = None,
     ) -> StaffRequestPageOut:
         now = now or datetime.now(UTC)
@@ -107,14 +124,20 @@ class StaffService:
         if statuses:
             where.append(R.status.in_([str(s) for s in statuses]))
         if service:
-            where.append(R.service == service)
+            where.append(or_(R.service == service, _has_item(service=service)))
         if space_id:
             assigned = select(RequestAssignment.id).where(
                 RequestAssignment.request_id == R.id,
                 RequestAssignment.space_id == space_id,
                 RequestAssignment.released_at.is_(None),
             )
-            where.append(or_(R.requested_space_id == space_id, assigned.exists()))
+            where.append(
+                or_(
+                    R.requested_space_id == space_id,
+                    _has_item(space_id=space_id),
+                    assigned.exists(),
+                )
+            )
         if start:
             where.append(R.end_at > start)
         if end:
@@ -134,6 +157,16 @@ class StaffService:
         if requester_type:
             where.append(R.requester_type == requester_type)
 
+        if sort == "due":
+            order = (
+                case((late, 0), else_=1),
+                R.response_due_at.asc().nulls_last(),
+                R.submitted_at.asc(),
+                R.id,
+            )
+        else:
+            order = (R.created_at.desc(), R.id.desc())
+
         total = await self.session.scalar(select(func.count()).select_from(R).where(*where))
         rows = (
             await self.session.execute(
@@ -141,23 +174,21 @@ class StaffService:
                 .outerjoin(ActivityType, ActivityType.code == R.activity_type)
                 .outerjoin(OrgUnit, OrgUnit.id == R.org_unit_id)
                 .where(*where)
-                .order_by(
-                    case((late, 0), else_=1),
-                    R.response_due_at.asc().nulls_last(),
-                    R.submitted_at.asc(),
-                    R.id,
-                )
+                .order_by(*order)
                 .offset((page - 1) * page_size)
                 .limit(page_size)
             )
         ).all()
         spaces = await self.requests._spaces({r.requested_space_id for r, _, _ in rows} - {None})
+        req_items = await self.requests.items_map([r for r, _, _ in rows])
         items = []
         for req, priority, unit_name in rows:
             tracked = S(req.status) in DUE_TRACKED and req.response_due_at is not None
             items.append(
                 StaffRequestItemOut(
-                    **self.requests._summary_fields(req, spaces.get(req.requested_space_id)),
+                    **self.requests._summary_fields(
+                        req, spaces.get(req.requested_space_id), req_items[req.id]
+                    ),
                     requester_type=req.requester_type,
                     requester_name=req.requester_name,
                     organization=req.organization_name or unit_name,
@@ -180,9 +211,10 @@ class StaffService:
         )
         roles = user_roles(user)
         mine = 0
-        if Role.REVISOR in roles:
+        is_admin = Role.ADMIN in roles
+        if is_admin or Role.REVISOR in roles:
             mine += by_status[S.PENDIENTE] + by_status[S.EN_REVISION]
-        if Role.APROBADOR in roles:
+        if is_admin or Role.APROBADOR in roles:
             mine += by_status[S.DERIVADA]
         return CountersOut(by_status=by_status, overdue=overdue or 0, mine_to_act=mine)
 
@@ -194,8 +226,8 @@ class StaffService:
         roles = user_roles(user)
         result = []
         for action in ACTIONS:
-            role = TRANSITIONS[_key(action)].allowed.get(S(req.status), "-")
-            if role != "-" and role is not None and str(role) in roles:
+            allowed = TRANSITIONS[_key(action)].allowed
+            if S(req.status) in allowed and role_permits(allowed[S(req.status)], roles):
                 result.append(action)
         return result
 
@@ -245,12 +277,19 @@ class StaffService:
     async def conflicts(self, req: ReservationRequest) -> ConflictsOut:
         R = ReservationRequest
         service = Service(req.service)
-        by_service = service in (Service.HOSPEDAJE, Service.ESTACIONAMIENTO)
         start, end = req.start_at, req.end_at
+        items = await emails.items_rows(self.session, req)
+        space_ids = [sp.id for sp, _ in items]
+        by_service = service == Service.HOSPEDAJE or not space_ids
         same_scope = (
             R.service == service
-            if by_service or req.requested_space_id is None
-            else R.requested_space_id == req.requested_space_id
+            if by_service
+            else or_(
+                R.requested_space_id.in_(space_ids),
+                select(RequestItem.id)
+                .where(RequestItem.request_id == R.id, RequestItem.space_id.in_(space_ids))
+                .exists(),
+            )
         )
         rows = (
             await self.session.execute(
@@ -269,7 +308,7 @@ class StaffService:
         space_scope = (
             Space.service == Service.HOSPEDAJE
             if service == Service.HOSPEDAJE
-            else Space.id == req.requested_space_id
+            else Space.id.in_(space_ids)
         )
         assigned = (
             await self.session.execute(
@@ -336,10 +375,11 @@ class StaffService:
         if S(req.status) in (*OPEN, S.APROBADA):
             if service == Service.HOSPEDAJE:
                 out.free_room_ids = await self.availability.free_rooms(start, end)
-            elif service == Service.ESTACIONAMIENTO and req.requested_space_id:
-                out.free_units = await self.availability.free_pool_units(
-                    req.requested_space_id, start, end
-                )
+            else:
+                # Plazas libres sobre el ítem de estacionamiento (principal o adicional).
+                est = next((sp for sp, _ in items if sp.service == Service.ESTACIONAMIENTO), None)
+                if est is not None:
+                    out.free_units = await self.availability.free_pool_units(est.id, start, end)
         return out
 
     # --- Acciones ---
@@ -351,7 +391,7 @@ class StaffService:
         key = _key(action)
         wf.ensure_allowed(req, key)
         role = wf.required_role(key, req.status)
-        if role is None or str(role) not in user_roles(user):
+        if not role_permits(role, user_roles(user)):
             raise AppError("FORBIDDEN", "No tienes permiso para esta acción.", 403)
         wf.ensure_not_own(req, Actor.of_user(user))
         return req
@@ -476,11 +516,10 @@ class StaffService:
                     "ROOMS_INVALID", "Alguna habitación no existe o no está activa.", 422
                 )
             return [(r, 1) for r in rooms]
-        space = await self._space_of(req)
-        if space is None:
+        items = await emails.items_rows(self.session, req)
+        if not items:
             raise AppError("SPACE_INVALID", "La solicitud no tiene espacio asignado.", 422)
-        units = req.requested_units if service == Service.ESTACIONAMIENTO else 1
-        return [(space, units)]
+        return items
 
     async def _assign(
         self,
@@ -500,13 +539,15 @@ class StaffService:
                     "SLOT_BLOCKED",
                     f"El espacio {space.name} está bloqueado en ese horario.",
                     409,
-                    {"space": space.code},
+                    {"space": space.code, "space_code": space.code},
                 )
+        failed = targets[0][0]
         try:
             async with self.session.begin_nested():
                 if release_first:
                     await self.workflow.release_assignments(req.id, now)
                 for space, units in targets:
+                    failed = space  # un flush por ítem para saber cuál chocó
                     self.session.add(
                         RequestAssignment(
                             request_id=req.id,
@@ -517,24 +558,22 @@ class StaffService:
                             created_by=actor.user_id,
                         )
                     )
-                await self.session.flush()
+                    await self.session.flush()
         except DBAPIError as exc:
             if pg_sqlstate(exc) != EXCLUSION_VIOLATION:
                 raise
             raise AppError(
                 "SLOT_UNAVAILABLE",
-                "El espacio o las plazas ya no están disponibles en ese horario.",
+                f"{failed.name} ya no está disponible en ese horario.",
                 409,
-                {"spaces": [s.code for s, _ in targets]},
+                {"space_code": failed.code, "spaces": [s.code for s, _ in targets]},
             ) from exc
 
     @staticmethod
     def _assigned_text(targets: list[tuple[Space, int]], service: Service) -> str:
         if service == Service.HOSPEDAJE:
             return "Habitaciones " + ", ".join(s.name for s, _ in targets)
-        if service == Service.ESTACIONAMIENTO:
-            return f"{targets[0][1]} plaza(s) de {targets[0][0].name}"
-        return targets[0][0].name
+        return emails.spaces_text(targets)
 
     @staticmethod
     def _assigned_meta(targets: list[tuple[Space, int]]) -> dict[str, Any]:
@@ -563,7 +602,11 @@ class StaffService:
             to_status=req.status,
             meta=self._assigned_meta(targets),
         )
-        await self.workflow.transition(req, "approve", actor, note, now=now)
+        direct = req.status != S.DERIVADA
+        meta = (
+            {"direct": True, "detail": "Aprobación directa por administrador"} if direct else None
+        )
+        await self.workflow.transition(req, "approve", actor, note, meta=meta, now=now)
         service = Service(req.service)
         await self._mail_requester(
             req,
@@ -596,10 +639,10 @@ class StaffService:
                 await self.settings.get("lodging_checkout_time"),
             )
         else:
-            assert space is not None
             start_at, end_at = data.start_at or req.start_at, data.end_at or req.end_at
-            open_time, close_time = await self.settings.hours(space)
-            validate_hourly_slot(start_at, end_at, open_time, close_time)
+            for item_space, _ in await emails.items_rows(self.session, req):
+                open_time, close_time = await self.settings.hours(item_space)
+                validate_hourly_slot(start_at, end_at, open_time, close_time)
         self._ensure_future(start_at, now)
         targets = await self._targets(req, data.room_ids)
         old_when = emails.format_when(req)
@@ -683,13 +726,14 @@ class StaffService:
         if include_pending:
             p_where = [R.status.in_([str(s) for s in OPEN]), overlaps(R, start, end)]
             if space_id:
-                p_where.append(R.requested_space_id == space_id)
+                p_where.append(or_(R.requested_space_id == space_id, _has_item(space_id=space_id)))
             if service:
-                p_where.append(R.service == service)
+                p_where.append(or_(R.service == service, _has_item(service=service)))
             reqs = list(
                 await self.session.scalars(select(R).where(*p_where).order_by(R.start_at, R.code))
             )
             spaces = await self.requests._spaces({r.requested_space_id for r in reqs} - {None})
+            req_items = await self.requests.items_map(reqs)
             pending = [
                 CalendarPendingOut(
                     request_id=r.id,
@@ -697,6 +741,7 @@ class StaffService:
                     service=r.service,
                     space=self.requests._space_ref(spaces.get(r.requested_space_id)),
                     units=r.requested_units,
+                    items=req_items[r.id],
                     start_at=r.start_at,
                     end_at=r.end_at,
                     requester_name=r.requester_name,

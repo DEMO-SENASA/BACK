@@ -10,6 +10,7 @@ from app.requests.schemas import (
     GuestOut,
     RequestDetailOut,
     RequesterOut,
+    RequestItemOut,
     RequestSummaryOut,
     SpaceRefOut,
 )
@@ -145,6 +146,7 @@ class CalendarPendingOut(BaseModel):
     service: Service
     space: SpaceRefOut | None
     units: int
+    items: list[RequestItemOut]
     start_at: datetime
     end_at: datetime
     requester_name: str | None

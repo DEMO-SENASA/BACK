@@ -1,10 +1,12 @@
 import uuid
 
+from fastapi import Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.models import OrgUnit
+from app.audit import service as audit
+from app.auth.models import OrgUnit, User
 from app.core.dberrors import UNIQUE_VIOLATION, pg_sqlstate
 from app.core.errors import AppError
 from app.org_units.schemas import OrgUnitCreateIn, OrgUnitUpdateIn
@@ -35,17 +37,32 @@ async def _commit(session: AsyncSession) -> None:
         raise
 
 
-async def create(session: AsyncSession, data: OrgUnitCreateIn) -> OrgUnit:
+async def create(
+    session: AsyncSession,
+    data: OrgUnitCreateIn,
+    actor: User | None = None,
+    request: Request | None = None,
+) -> OrgUnit:
     code = data.code.strip().upper()
     if await _code_exists(session, code, None):
         raise _code_taken()
-    unit = OrgUnit(code=code, name=data.name.strip(), active=True)
+    unit = OrgUnit(id=uuid.uuid4(), code=code, name=data.name.strip(), active=True)
     session.add(unit)
+    fields = {"code": unit.code, "name": unit.name, "active": True}
+    await audit.record(
+        session, actor, "ORG_UNIT_CREATED", "org_unit", unit.id, audit.diff({}, fields), request
+    )
     await _commit(session)
     return unit
 
 
-async def update(session: AsyncSession, unit_id: uuid.UUID, data: OrgUnitUpdateIn) -> OrgUnit:
+async def update(
+    session: AsyncSession,
+    unit_id: uuid.UUID,
+    data: OrgUnitUpdateIn,
+    actor: User | None = None,
+    request: Request | None = None,
+) -> OrgUnit:
     unit = await session.get(OrgUnit, unit_id)
     if unit is None:
         raise AppError("ORG_UNIT_NOT_FOUND", "La unidad no existe.", 404)
@@ -58,6 +75,15 @@ async def update(session: AsyncSession, unit_id: uuid.UUID, data: OrgUnitUpdateI
             raise _code_taken()
     if "name" in changes:
         changes["name"] = changes["name"].strip()
+    await audit.record(
+        session,
+        actor,
+        "ORG_UNIT_UPDATED",
+        "org_unit",
+        unit.id,
+        audit.diff({f: getattr(unit, f) for f in changes}, changes),
+        request,
+    )
     for field, value in changes.items():
         setattr(unit, field, value)
     await _commit(session)

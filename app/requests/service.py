@@ -28,20 +28,30 @@ from app.domain.timeutils import (
     validate_hourly_slot,
 )
 from app.requests import emails
-from app.requests.models import RequestEvent, RequestGuest, ReservationRequest
+from app.requests.models import (
+    RequestEvent,
+    RequestGuest,
+    RequestItem,
+    RequestVehicle,
+    ReservationRequest,
+)
 from app.requests.schemas import (
     ActivityTypeRefOut,
     AssignmentOut,
     EventOut,
     GuestOut,
+    ItemSpaceOut,
+    KitchenDiningRequestIn,
     LodgingRequestIn,
     OrgUnitRefOut,
     RequestDetailOut,
     RequesterOut,
     RequestIn,
+    RequestItemOut,
     RequestPageOut,
     RequestSummaryOut,
     SpaceRefOut,
+    VehicleOut,
 )
 from app.requests.workflow import Actor, RequestWorkflow
 from app.settings.service import SettingsService
@@ -50,7 +60,10 @@ from app.spaces.models import ActivityType, RequestAssignment, Space
 
 TRACKING_PURPOSE = "GUEST_TRACKING"
 ANONYMIZED = "[anonimizado]"
-EXTERNAL_BLOCKED = frozenset({Service.COCINA, Service.COMEDOR})
+KITCHEN_DINING = (Service.COCINA, Service.COMEDOR)
+EXTERNAL_DENIED = AppError(
+    "EXTERNAL_NOT_ALLOWED", "Este servicio no está disponible para solicitantes externos.", 403
+)
 CANCELLABLE = (S.PENDIENTE, S.EN_REVISION, S.OBSERVADA, S.DERIVADA, S.APROBADA)
 NOT_FOUND = AppError("REQUEST_NOT_FOUND", "No encontramos la solicitud.", 404)
 
@@ -63,10 +76,21 @@ def mask_doc(number: str | None) -> str | None:
 
 
 @dataclass
+class Item:
+    space: Space
+    units: int
+
+
+@dataclass
 class Draft:
     values: dict[str, Any]
     guests: list[Any]
-    space: Space | None
+    items: list[Item]
+    vehicles: list[Any]
+
+    @property
+    def main_space(self) -> Space | None:
+        return self.items[0].space if self.items else None
 
 
 class RequestService:
@@ -78,11 +102,8 @@ class RequestService:
 
     # --- Reglas de §2 ---
 
-    async def _resolve_space(self, payload: RequestIn) -> Space | None:
-        service = Service(payload.service)
-        if service == Service.HOSPEDAJE:
-            return None
-        space_id = payload.space_id  # type: ignore[union-attr]
+    async def _single_space(self, space_id: uuid.UUID | None, service: Service) -> Space:
+        """Espacio del servicio: el indicado o, si se omite, el único activo."""
         if space_id is not None:
             space = await self.session.get(Space, space_id)
             if space is None or not space.active or space.service != service:
@@ -97,29 +118,36 @@ class RequestService:
             raise AppError("SPACE_INVALID", "Indica el espacio que deseas reservar.", 422)
         return rows[0]
 
-    async def _check_external(self, service: Service, space: Space | None) -> None:
-        if service in EXTERNAL_BLOCKED:
-            allowed = False
-        elif space is not None:
-            allowed = space.allow_external
-        else:
-            allowed = bool(
-                await self.session.scalar(
-                    select(func.count())
-                    .select_from(Space)
-                    .where(
-                        Space.service == service,
-                        Space.active.is_(True),
-                        Space.allow_external.is_(True),
-                    )
-                )
-            )
-        if not allowed:
-            raise AppError(
-                "EXTERNAL_NOT_ALLOWED",
-                "Este servicio no está disponible para solicitantes externos.",
-                403,
-            )
+    async def _resolve_items(self, payload: RequestIn, external: bool) -> list[Item]:
+        """Ítems pedidos (el primero es el principal); hospedaje no tiene ítems."""
+        if isinstance(payload, LodgingRequestIn):
+            return []
+        if isinstance(payload, KitchenDiningRequestIn):
+            if external:
+                raise EXTERNAL_DENIED
+            spaces = []
+            for sid in payload.space_ids:
+                space = await self.session.get(Space, sid)
+                if space is None or not space.active or space.service not in KITCHEN_DINING:
+                    raise AppError("SPACE_INVALID", "El espacio no está disponible.", 422)
+                spaces.append(space)
+            spaces.sort(key=lambda sp: sp.service != Service.COCINA)  # la cocina va primero
+            return [Item(sp, 1) for sp in spaces]
+        service = Service(payload.service)
+        if external and service == Service.ESTACIONAMIENTO:
+            raise EXTERNAL_DENIED
+        main = await self._single_space(payload.space_id, service)
+        if external and not main.allow_external:
+            raise EXTERNAL_DENIED
+        if service == Service.ESTACIONAMIENTO:
+            return [Item(main, payload.spaces_count)]
+        items = [Item(main, 1)]
+        parking = getattr(payload, "parking", None)
+        if parking is not None:
+            # El adicional lo pueden pedir también los invitados (no depende de allow_external).
+            est = await self._single_space(None, Service.ESTACIONAMIENTO)
+            items.append(Item(est, parking.spaces_count))
+        return items
 
     async def _active_org_unit(self, org_unit_id: uuid.UUID) -> uuid.UUID:
         unit = await self.session.get(OrgUnit, org_unit_id)
@@ -176,13 +204,15 @@ class RequestService:
         existing: ReservationRequest | None = None,
     ) -> Draft:
         """Valida todas las reglas de §2 y devuelve los valores a persistir."""
-        service = Service(payload.service)
-        settings = self.settings
-        space = await self._resolve_space(payload)
         external = actor.type == ActorType.GUEST
-        if external:
-            await self._check_external(service, space)
+        items = await self._resolve_items(payload, external)
+        service = Service(payload.service)
+        if isinstance(payload, KitchenDiningRequestIn):
+            has_kitchen = any(i.space.service == Service.COCINA for i in items)
+            service = Service.COCINA if has_kitchen else Service.COMEDOR
+        settings = self.settings
         requester = self._requester_values(actor, payload, existing, now)
+        attendees = getattr(payload, "attendees", None)
 
         # Horario / rango y parámetros efectivos.
         if isinstance(payload, LodgingRequestIn):
@@ -194,27 +224,22 @@ class RequestService:
             )
             min_advance = await settings.get("min_advance_minutes")
             sla = await settings.get("response_sla_minutes")
+            units = payload.rooms
         else:
-            assert space is not None
             start_at, end_at = payload.start_at, payload.end_at
-            open_time, close_time = await settings.hours(space)
-            validate_hourly_slot(start_at, end_at, open_time, close_time)
-            min_advance = await settings.effective(space, "min_advance_minutes")
-            sla = await settings.effective(space, "response_sla_minutes")
+            main = items[0].space
+            min_advance = await settings.effective(main, "min_advance_minutes")
+            sla = await settings.effective(main, "response_sla_minutes")
+            units = items[0].units
+        for item in items:
+            try:
+                await self._validate_item(item, service, attendees, start_at, end_at)
+            except AppError as exc:
+                exc.details = {**(exc.details or {}), "space_code": item.space.code}
+                raise
         check_advance(start_at, now, min_advance)
-
-        # Capacidad.
-        attendees = getattr(payload, "attendees", None)
-        units = getattr(payload, "spaces_count", None) or getattr(payload, "rooms", None) or 1
-        if space is not None and space.capacity:
-            requested = attendees if service != Service.ESTACIONAMIENTO else units
-            if requested is not None and requested > space.capacity:
-                raise AppError(
-                    "CAPACITY_EXCEEDED",
-                    f"La capacidad máxima es {space.capacity}.",
-                    422,
-                    {"capacity": space.capacity},
-                )
+        if not items:
+            await self._check_rooms(start_at, end_at, units)
 
         # Tipo de actividad del mismo servicio.
         activity = await self.session.get(ActivityType, payload.activity_type)
@@ -230,8 +255,6 @@ class RequestService:
         )
         if actor.user is not None:
             org_unit_id = org_unit_id or actor.user.org_unit_id
-
-        await self._check_availability(service, space, start_at, end_at, units)
 
         open_time = await settings.get("default_open_time")
         close_time = await settings.get("default_close_time")
@@ -249,30 +272,40 @@ class RequestService:
             "attendees": attendees,
             "external_participation": getattr(payload, "external_participation", False),
             "notes": payload.notes,
-            "requested_space_id": space.id if space else None,
+            "requested_space_id": items[0].space.id if items else None,
             "requested_units": units,
             "start_at": start_at,
             "end_at": end_at,
             "submitted_at": now,
             "response_due_at": due,
         }
-        return Draft(values, getattr(payload, "guests", []), space)
+        vehicles = getattr(payload, "vehicles", None)
+        if vehicles is None and getattr(payload, "parking", None):
+            vehicles = payload.parking.vehicles
+        return Draft(values, getattr(payload, "guests", []), items, vehicles or [])
 
-    async def _check_availability(
-        self, service: Service, space: Space | None, start: datetime, end: datetime, units: int
+    async def _validate_item(
+        self,
+        item: Item,
+        service: Service,
+        attendees: int | None,
+        start: datetime,
+        end: datetime,
     ) -> None:
+        """Horario, capacidad y disponibilidad de un ítem (el llamador agrega `space_code`)."""
+        space, units = item.space, item.units
+        open_time, close_time = await self.settings.hours(space)
+        validate_hourly_slot(start, end, open_time, close_time)
+        is_pool = space.service == Service.ESTACIONAMIENTO
+        requested = units if is_pool else attendees
+        if space.capacity and requested is not None and requested > space.capacity:
+            raise AppError(
+                "CAPACITY_EXCEEDED",
+                f"La capacidad máxima es {space.capacity}.",
+                422,
+                {"capacity": space.capacity},
+            )
         av = self.availability
-        if service == Service.HOSPEDAJE:
-            free = await av.free_rooms(start, end)
-            if len(free) < units:
-                raise AppError(
-                    "SLOT_UNAVAILABLE",
-                    "No hay suficientes habitaciones libres en esas fechas.",
-                    409,
-                    {"free_rooms": len(free), "requested": units},
-                )
-            return
-        assert space is not None
         if await av.blocks_overlapping(space.id, start, end):
             raise AppError(
                 "SLOT_UNAVAILABLE",
@@ -280,7 +313,7 @@ class RequestService:
                 409,
                 {"reason": "BLOCKED"},
             )
-        if service == Service.ESTACIONAMIENTO:
+        if is_pool:
             free_units = await av.free_pool_units(space.id, start, end)
             if free_units < units:
                 raise AppError(
@@ -289,7 +322,7 @@ class RequestService:
                     409,
                     {"free_units": free_units, "requested": units},
                 )
-        elif await av.active_assignments(space.id, start, end):
+        elif not await av.is_slot_free(space.id, start, end):
             raise AppError(
                 "SLOT_UNAVAILABLE",
                 "El espacio ya está reservado en ese horario.",
@@ -297,11 +330,43 @@ class RequestService:
                 {"reason": "RESERVED"},
             )
 
+    async def _check_rooms(self, start: datetime, end: datetime, units: int) -> None:
+        free = await self.availability.free_rooms(start, end)
+        if len(free) < units:
+            raise AppError(
+                "SLOT_UNAVAILABLE",
+                "No hay suficientes habitaciones libres en esas fechas.",
+                409,
+                {"free_rooms": len(free), "requested": units},
+            )
+
     # --- Acciones ---
 
     async def _notify_staff_new(self, req: ReservationRequest, space: Space | None) -> None:
         for to in await emails.active_emails(self.session, Role.REVISOR):
             await emails.queue_mail(self.session, to, "STAFF_NEW_REQUEST", req, space)
+
+    async def _replace_items(self, req_id: uuid.UUID, draft: Draft) -> None:
+        """Guarda ítems y vehículos de la solicitud (reemplaza los anteriores)."""
+        await self.session.execute(delete(RequestItem).where(RequestItem.request_id == req_id))
+        await self.session.execute(
+            delete(RequestVehicle).where(RequestVehicle.request_id == req_id)
+        )
+        for item in draft.items:
+            self.session.add(
+                RequestItem(request_id=req_id, space_id=item.space.id, units=item.units)
+            )
+        base = datetime.now(UTC)
+        for i, v in enumerate(draft.vehicles):  # created_at distinto: conserva el orden
+            self.session.add(
+                RequestVehicle(
+                    request_id=req_id,
+                    plate=v.plate,
+                    description=v.description,
+                    created_at=base + timedelta(microseconds=i),
+                )
+            )
+        await self.session.flush()
 
     async def create(
         self, actor: Actor, payload: RequestIn, now: datetime | None = None
@@ -312,6 +377,7 @@ class RequestService:
         self.session.add(req)
         await self.session.flush()
         self._add_guests(req.id, draft.guests)
+        await self._replace_items(req.id, draft)
         self.workflow.add_event(
             req, EventAction.CREATED, actor, from_status=None, to_status=S.PENDIENTE
         )
@@ -321,9 +387,9 @@ class RequestService:
         to = req.requester_email
         if to:
             await emails.queue_mail(
-                self.session, str(to), "REQUEST_RECEIVED", req, draft.space, link=link
+                self.session, str(to), "REQUEST_RECEIVED", req, draft.main_space, link=link
             )
-        await self._notify_staff_new(req, draft.space)
+        await self._notify_staff_new(req, draft.main_space)
         await self.session.commit()
         return req
 
@@ -353,13 +419,15 @@ class RequestService:
         now = now or datetime.now(UTC)
         req = await self.workflow.lock(req.id)
         self.workflow.ensure_allowed(req, "resubmit")
-        if payload.service != req.service:
+        family = KITCHEN_DINING if req.service in KITCHEN_DINING else (req.service,)
+        if payload.service not in family:
             raise AppError("SERVICE_MISMATCH", "No se puede cambiar el servicio solicitado.", 422)
         draft = await self._build(actor, payload, now, existing=req)
         for key, value in draft.values.items():
             setattr(req, key, value)
         await self.session.execute(delete(RequestGuest).where(RequestGuest.request_id == req.id))
         self._add_guests(req.id, draft.guests)
+        await self._replace_items(req.id, draft)
         await self.workflow.transition(req, "resubmit", actor, now=now)
         await self.session.execute(
             update(AuthToken)
@@ -370,7 +438,7 @@ class RequestService:
             )
             .values(expires_at=await self._tracking_expiry(req))
         )
-        await self._notify_staff_new(req, draft.space)
+        await self._notify_staff_new(req, draft.main_space)
         await self.session.commit()
         return req
 
@@ -478,14 +546,15 @@ class RequestService:
             await self.session.scalars(
                 select(ReservationRequest)
                 .where(*conds)
-                .order_by(ReservationRequest.created_at.desc(), ReservationRequest.id)
+                .order_by(ReservationRequest.created_at.desc(), ReservationRequest.id.desc())
                 .limit(page_size)
                 .offset((page - 1) * page_size)
             )
         )
         spaces = await self._spaces({r.requested_space_id for r in rows if r.requested_space_id})
+        items = await self.items_map(rows)
         return RequestPageOut(
-            items=[self._summary(r, spaces.get(r.requested_space_id)) for r in rows],
+            items=[self._summary(r, spaces.get(r.requested_space_id), items[r.id]) for r in rows],
             total=total or 0,
             page=page,
             page_size=page_size,
@@ -497,11 +566,39 @@ class RequestService:
         rows = await self.session.scalars(select(Space).where(Space.id.in_(ids)))
         return {s.id: s for s in rows}
 
+    async def items_map(
+        self, reqs: list[ReservationRequest]
+    ) -> dict[uuid.UUID, list[RequestItemOut]]:
+        """Ítems por solicitud; el principal primero, luego por orden del espacio."""
+        out: dict[uuid.UUID, list[RequestItemOut]] = {r.id: [] for r in reqs}
+        if not reqs:
+            return out
+        main = {r.id: r.requested_space_id for r in reqs}
+        rows = (
+            await self.session.execute(
+                select(RequestItem, Space)
+                .join(Space, Space.id == RequestItem.space_id)
+                .where(RequestItem.request_id.in_(out))
+                .order_by(Space.sort_order, Space.code)
+            )
+        ).all()
+        rows.sort(key=lambda row: row[0].space_id != main[row[0].request_id])  # estable
+        for item, sp in rows:
+            out[item.request_id].append(
+                RequestItemOut(
+                    space=ItemSpaceOut(id=sp.id, code=sp.code, name=sp.name, service=sp.service),
+                    units=item.units,
+                )
+            )
+        return out
+
     @staticmethod
     def _space_ref(space: Space | None) -> SpaceRefOut | None:
         return SpaceRefOut(id=space.id, code=space.code, name=space.name) if space else None
 
-    def _summary_fields(self, req: ReservationRequest, space: Space | None) -> dict[str, Any]:
+    def _summary_fields(
+        self, req: ReservationRequest, space: Space | None, items: list[RequestItemOut]
+    ) -> dict[str, Any]:
         lodging = req.service == Service.HOSPEDAJE
         return {
             "id": req.id,
@@ -514,14 +611,17 @@ class RequestService:
             "check_in_date": to_lima(req.start_at).date() if lodging else None,
             "check_out_date": to_lima(req.end_at).date() if lodging else None,
             "requested_units": req.requested_units,
+            "items": items,
             "activity_name": req.activity_name,
             "submitted_at": req.submitted_at,
             "response_due_at": req.response_due_at,
             "created_at": req.created_at,
         }
 
-    def _summary(self, req: ReservationRequest, space: Space | None) -> RequestSummaryOut:
-        return RequestSummaryOut(**self._summary_fields(req, space))
+    def _summary(
+        self, req: ReservationRequest, space: Space | None, items: list[RequestItemOut]
+    ) -> RequestSummaryOut:
+        return RequestSummaryOut(**self._summary_fields(req, space, items))
 
     @staticmethod
     def _actor_label(event: RequestEvent, req: ReservationRequest) -> str:
@@ -574,12 +674,25 @@ class RequestService:
         events = await self.session.scalars(
             select(RequestEvent).where(RequestEvent.request_id == req.id).order_by(RequestEvent.id)
         )
+        items = (await self.items_map([req]))[req.id]
+        # Las placas no se muestran en el seguimiento sin sesión.
+        vehicles = (
+            list(
+                await self.session.scalars(
+                    select(RequestVehicle)
+                    .where(RequestVehicle.request_id == req.id)
+                    .order_by(RequestVehicle.created_at, RequestVehicle.id)
+                )
+            )
+            if sensitive
+            else []
+        )
         can_cancel = not anon and req.status in CANCELLABLE
         if can_cancel and req.status == S.APROBADA:
             minutes = await self._cancel_min_minutes(space)
             can_cancel = now <= req.start_at - timedelta(minutes=minutes)
         return RequestDetailOut(
-            **self._summary_fields(req, space),
+            **self._summary_fields(req, space, items),
             purpose=req.purpose,
             activity_type=ActivityTypeRefOut(
                 code=activity.code, label=activity.label, priority=activity.priority
@@ -611,6 +724,7 @@ class RequestService:
                 )
                 for g in guests
             ],
+            vehicles=[VehicleOut(plate=v.plate, description=v.description) for v in vehicles],
             assignments=[
                 AssignmentOut(
                     space=SpaceRefOut(id=sp.id, code=sp.code, name=sp.name),

@@ -11,7 +11,7 @@ from app.core.security import hash_token, new_opaque_token
 from app.domain.enums import RequesterType, Role, Service
 from app.domain.timeutils import to_lima
 from app.email.outbox import enqueue_email
-from app.requests.models import ReservationRequest
+from app.requests.models import RequestItem, RequestVehicle, ReservationRequest
 from app.settings.service import SettingsService
 from app.spaces.models import Space
 
@@ -109,6 +109,39 @@ def _space_row(req: ReservationRequest, space_name: str) -> tuple[str, str]:
     return "Espacio", space_name
 
 
+async def items_rows(session: AsyncSession, req: ReservationRequest) -> list[tuple[Space, int]]:
+    rows = (
+        await session.execute(
+            select(Space, RequestItem.units)
+            .join(RequestItem, RequestItem.space_id == Space.id)
+            .where(RequestItem.request_id == req.id)
+            .order_by(Space.sort_order, Space.code)
+        )
+    ).all()
+    # El ítem principal va primero (orden estable).
+    return sorted(((sp, n) for sp, n in rows), key=lambda r: r[0].id != req.requested_space_id)
+
+
+def spaces_text(items: list[tuple[Space, int]]) -> str:
+    """ "Auditorio institucional; Estacionamiento: 5 plazas"."""
+    parts = []
+    for space, units in items:
+        if space.service == Service.ESTACIONAMIENTO:
+            parts.append(f"{space.name}: {units} {'plaza' if units == 1 else 'plazas'}")
+        else:
+            parts.append(space.name)
+    return "; ".join(parts)
+
+
+async def _vehicles_text(session: AsyncSession, req: ReservationRequest) -> str:
+    rows = await session.execute(
+        select(RequestVehicle.plate, RequestVehicle.description)
+        .where(RequestVehicle.request_id == req.id, RequestVehicle.plate.is_not(None))
+        .order_by(RequestVehicle.created_at, RequestVehicle.id)
+    )
+    return "; ".join(f"{plate} ({desc})" if desc else plate for plate, desc in rows)
+
+
 def request_payload(req: ReservationRequest, space: Space | None, **extra: object) -> dict:
     return {
         "code": req.code,
@@ -136,11 +169,17 @@ async def queue_mail(
     link = extra.pop("link", None) or await _link_for(session, req, template, staff)
     payload = request_payload(req, space, link=link, **extra)
     space_label, space_value = _space_row(req, payload["space_name"])
+    items = await items_rows(session, req)
+    if items and not (len(items) == 1 and req.service == Service.ESTACIONAMIENTO):
+        space_label = "Espacios" if len(items) > 1 else "Espacio"
+        space_value = spaces_text(items)
     context = {
         **payload,  # incluye los extras (motivo, nota, asignado, etc.)
         "service": SERVICE_LABELS[Service(req.service)],
         "space_label": space_label,
         "space": space_value,
+        # Las placas solo van en el contexto del correo (no en `payload` ni en logs).
+        "vehicles": await _vehicles_text(session, req),
         "status": STATUS_LABELS.get(req.status, req.status),
         "external": not staff
         and not template.startswith("STAFF_")

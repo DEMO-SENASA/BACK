@@ -3,9 +3,11 @@ import uuid
 from datetime import time
 from typing import Any
 
+from fastapi import Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.audit import service as audit
 from app.core.errors import AppError
 from app.domain.timeutils import hhmm, parse_hhmm
 from app.settings.models import AppSetting
@@ -111,7 +113,9 @@ class SettingsService:
         rows = await self.session.scalars(select(AppSetting).order_by(AppSetting.key))
         return list(rows)
 
-    async def update(self, key: str, value: Any, user_id: uuid.UUID) -> AppSetting:
+    async def update(
+        self, key: str, value: Any, user_id: uuid.UUID, request: Request | None = None
+    ) -> AppSetting:
         setting = await self.session.get(AppSetting, key)
         if setting is None:
             raise AppError(
@@ -120,8 +124,12 @@ class SettingsService:
         clean = validate_setting_value(key, value)
         if key in ("default_open_time", "default_close_time"):
             await self._check_default_hours(key, clean)
+        changes = audit.diff({"value": setting.value}, {"value": clean})
         setting.value = clean
         setting.updated_by = user_id
+        await audit.record(
+            self.session, user_id, "SETTING_UPDATED", "setting", key, changes, request
+        )
         await self.session.commit()
         await self.session.refresh(setting)
         self.invalidate()
