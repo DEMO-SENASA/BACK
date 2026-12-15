@@ -20,7 +20,6 @@ from app.domain.enums import (
 )
 from app.domain.enums import RequestStatus as S
 from app.domain.timeutils import (
-    advance_text,
     check_advance,
     compute_response_due,
     lodging_range,
@@ -28,6 +27,7 @@ from app.domain.timeutils import (
     validate_hourly_slot,
 )
 from app.requests import emails
+from app.requests.cancellation import cancel_policy
 from app.requests.models import (
     RequestEvent,
     RequestGuest,
@@ -454,16 +454,21 @@ class RequestService:
             else None
         )
         was_approved = req.status == S.APROBADA
-        if was_approved:
-            minutes = await self._cancel_min_minutes(space)
-            if now > req.start_at - timedelta(minutes=minutes):
-                raise AppError(
-                    "CANCEL_TOO_LATE",
-                    "Una reserva aprobada solo se puede cancelar con al menos "
-                    f"{advance_text(minutes)} de anticipación.",
-                    409,
-                    {"cancel_min_minutes": minutes},
-                )
+        policy = await cancel_policy(self.settings, req, space)
+        if policy.too_late(now):
+            deadline = to_lima(policy.deadline)
+            raise AppError(
+                "CANCEL_TOO_LATE",
+                f"El plazo para cancelar venció el {emails.format_day(deadline)}, "
+                f"{deadline:%H:%M}. "
+                f"Para una cancelación extraordinaria, {policy.contact_text()}.",
+                409,
+                {
+                    "cancel_min_minutes": policy.minutes,
+                    "cancel_deadline": policy.deadline.isoformat(),
+                    "extraordinary_cancel_email": policy.email,
+                },
+            )
         await self.workflow.transition(req, "cancel", actor, reason, now=now)
         extra = {"reason": req.cancel_reason}
         if req.requester_email:
@@ -477,11 +482,6 @@ class RequestService:
                 )
         await self.session.commit()
         return req
-
-    async def _cancel_min_minutes(self, space: Space | None) -> int:
-        if space is None:
-            return await self.settings.get("cancel_min_minutes")
-        return await self.settings.effective(space, "cancel_min_minutes")
 
     # --- Consulta ---
 
@@ -687,10 +687,10 @@ class RequestService:
             if sensitive
             else []
         )
-        can_cancel = not anon and req.status in CANCELLABLE
-        if can_cancel and req.status == S.APROBADA:
-            minutes = await self._cancel_min_minutes(space)
-            can_cancel = now <= req.start_at - timedelta(minutes=minutes)
+        cancellable = not anon and req.status in CANCELLABLE
+        policy = await cancel_policy(self.settings, req, space)
+        too_late = cancellable and policy.too_late(now)
+        can_cancel = cancellable and not too_late
         return RequestDetailOut(
             **self._summary_fields(req, space, items),
             purpose=req.purpose,
@@ -749,5 +749,8 @@ class RequestService:
             cancel_reason=req.cancel_reason,
             anonymized=anon,
             can_cancel=can_cancel,
+            cancel_deadline=policy.deadline if cancellable else None,
+            cancel_blocked="TOO_LATE" if too_late else None,
+            extraordinary_cancel_email=policy.email,
             can_resubmit=not anon and req.status == S.OBSERVADA,
         )

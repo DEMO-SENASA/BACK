@@ -2,3 +2,6 @@
 {% block title %}Tu solicitud fue aprobada{% endblock %}
 {% block intro %}Tu reserva está confirmada. Estos son los detalles.{% endblock %}
 {% block cta %}Ver mi reserva{% endblock %}
+{% block after %}{% if cancel_contact %}
+<p style="margin:8px 0 0 0;font-size:14px;color:#1f2937;">{% if cancel_until %}Puedes cancelar hasta el <strong>{{ cancel_until }}</strong>. Después, la cancelación es extraordinaria: {{ cancel_contact }}.{% else %}El plazo para cancelar ya venció. Para una cancelación extraordinaria, {{ cancel_contact }}.{% endif %}</p>
+{% endif %}{% endblock %}

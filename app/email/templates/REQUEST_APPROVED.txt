@@ -3,6 +3,9 @@ Solicitud {{ code }} aprobada
 Tu solicitud fue aprobada.
 
 {% include "_summary.txt" %}
+{% if cancel_until %}Puedes cancelar hasta el {{ cancel_until }}. Después, la cancelación es extraordinaria: {{ cancel_contact }}.
+{% elif cancel_contact %}El plazo para cancelar ya venció. Para una cancelación extraordinaria, {{ cancel_contact }}.
+{% endif %}
 {% if link %}Ver mi reserva:
 {{ link }}
 

@@ -1,6 +1,6 @@
 """Correos de solicitudes (§7): arma contexto y enlaces; las plantillas viven en `app/email`."""
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +11,7 @@ from app.core.security import hash_token, new_opaque_token
 from app.domain.enums import RequesterType, Role, Service
 from app.domain.timeutils import to_lima
 from app.email.outbox import enqueue_email
+from app.requests.cancellation import cancel_policy
 from app.requests.models import RequestItem, RequestVehicle, ReservationRequest
 from app.settings.service import SettingsService
 from app.spaces.models import Space
@@ -21,6 +22,8 @@ MONTHS = [
     "enero", "febrero", "marzo", "abril", "mayo", "junio",
     "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
 ]  # fmt: skip
+# Correos que informan hasta cuándo puede cancelar el solicitante.
+CANCEL_NOTICE_TEMPLATES = {"REQUEST_APPROVED", "REQUEST_REMINDER"}
 SERVICE_LABELS = {
     Service.AUDITORIO: "Auditorio",
     Service.COCINA: "Cocina",
@@ -185,6 +188,15 @@ async def queue_mail(
         and not template.startswith("STAFF_")
         and req.requester_type == RequesterType.EXTERNO,
     }
+    if template in CANCEL_NOTICE_TEMPLATES:
+        policy = await cancel_policy(SettingsService(session), req, space)
+        deadline = to_lima(policy.deadline)
+        context["cancel_until"] = (
+            f"{format_day(deadline)}, {deadline:%H:%M}"
+            if not policy.too_late(datetime.now(UTC))
+            else None
+        )
+        context["cancel_contact"] = policy.contact_text()
     enqueue_email(session, to, template, context, payload=payload, request_id=req.id)
 
 

@@ -74,7 +74,7 @@ async def test_settings_auth(client, db):
 async def test_settings_list_and_put_valid(client, db):
     admin = await as_admin(client, db)
     items = (await client.get(BASE)).json()
-    assert len(items) == 10 and [i["key"] for i in items] == sorted(i["key"] for i in items)
+    assert len(items) == 11 and [i["key"] for i in items] == sorted(i["key"] for i in items)
     r = await client.put(f"{BASE}/min_advance_minutes", json={"value": 720})
     assert r.status_code == 200
     assert r.json()["value"] == 720 and r.json()["updated_by"] == str(admin)

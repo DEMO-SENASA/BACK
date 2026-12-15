@@ -540,7 +540,7 @@ async def test_cancel_approved_too_late_and_in_time(client, db):
     rid, _ = await booked(db, uid, "AUD", soon, soon + timedelta(hours=1))
     r = await client.post(f"/api/requests/{rid}/cancel", json={"reason": "cambio de planes"})
     assert r.status_code == 409 and r.json()["error"]["code"] == "CANCEL_TOO_LATE"
-    assert "3 horas" in r.json()["error"]["message"]
+    assert "El plazo para cancelar venció" in r.json()["error"]["message"]
     assert (await client.get(f"/api/requests/{rid}")).json()["can_cancel"] is False
 
     later = datetime(2030, 5, 10, 9, tzinfo=LIMA)

@@ -13,7 +13,7 @@ from app.domain.timeutils import hhmm, parse_hhmm
 from app.settings.models import AppSetting
 from app.spaces.models import Space
 
-# Tipo de cada parámetro: "time" (HH:MM), "int" (entero >= 0), "bool" o "domain".
+# Tipo de cada parámetro: "time" (HH:MM), "int" (>= 0), "bool", "domain" o "email" (opcional).
 SETTING_KINDS: dict[str, str] = {
     "default_open_time": "time",
     "default_close_time": "time",
@@ -25,6 +25,7 @@ SETTING_KINDS: dict[str, str] = {
     "personal_data_retention_hours": "int",
     "sla_business_hours_only": "bool",
     "allowed_email_domain": "domain",
+    "extraordinary_cancel_email": "email",
 }
 
 # Atributo del espacio (override) -> clave global.
@@ -37,6 +38,7 @@ SPACE_OVERRIDES: dict[str, str] = {
 }
 
 _DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def _invalid(key: str, message: str) -> AppError:
@@ -67,6 +69,12 @@ def validate_setting_value(key: str, value: Any) -> Any:
         if not isinstance(value, str) or not _DOMAIN_RE.match(value.strip().lower()):
             raise _invalid(key, "El dominio no es válido (por ejemplo senasa.gob.pe).")
         return value.strip().lower()
+    if kind == "email":
+        # Vacío = no configurado.
+        clean = value.strip() if isinstance(value, str) else None
+        if clean is None or (clean and not _EMAIL_RE.match(clean)):
+            raise _invalid(key, "El correo no es válido (por ejemplo gestion@senasa.gob.pe).")
+        return clean
     return value
 
 

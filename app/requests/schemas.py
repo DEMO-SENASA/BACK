@@ -252,6 +252,9 @@ class RequestDetailOut(RequestSummaryOut):
     cancel_reason: str | None
     anonymized: bool
     can_cancel: bool
+    cancel_deadline: datetime | None
+    cancel_blocked: Literal["TOO_LATE"] | None
+    extraordinary_cancel_email: str | None
     can_resubmit: bool
 
 
