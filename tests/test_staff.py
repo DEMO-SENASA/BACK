@@ -600,13 +600,9 @@ async def test_anonymize_expired(db):
         await scalar(db, "SELECT requester_email FROM reservation_requests WHERE id = :i", i=ids[1])
         == "c@x.com"
     )
-    used = await scalar(
-        db, "SELECT used_at IS NOT NULL FROM auth_tokens WHERE request_id = :i", i=ids[0]
-    )
-    pending_used = await scalar(
-        db, "SELECT used_at IS NOT NULL FROM auth_tokens WHERE request_id = :i", i=ids[1]
-    )
-    assert used is True and pending_used is False
+    gone = await scalar(db, "SELECT count(*) FROM auth_tokens WHERE request_id = :i", i=ids[0])
+    kept = await scalar(db, "SELECT count(*) FROM auth_tokens WHERE request_id = :i", i=ids[1])
+    assert gone == 0 and kept == 1
     async with db() as s:
         assert await anonymize_expired(s) == 0
 

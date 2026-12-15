@@ -16,6 +16,7 @@ from app.core.db import create_engine, create_session_factory
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging
 from app.core.security_headers import SecurityHeadersMiddleware
+from app.core.session import SessionHeadersMiddleware
 from app.email.immediate import ImmediateEmailMiddleware, wait_pending
 from app.email.sender import build_sender
 from app.guest.router import router as guest_router
@@ -70,6 +71,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
 
+    app.add_middleware(SessionHeadersMiddleware)
     app.add_middleware(ImmediateEmailMiddleware)
     app.add_middleware(CsrfOriginMiddleware, allowed_origins=settings.allowed_origins)
     app.add_middleware(
@@ -83,7 +85,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_origins=settings.allowed_origins,
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Content-Type", "Accept"],
+            allow_headers=["Content-Type", "Accept", "X-Session-Renew"],
+            expose_headers=["X-Session-Expires-At", "X-Session-Kind"],
         )
     app.add_middleware(SecurityHeadersMiddleware, hsts=settings.environment == "production")
     register_error_handlers(app)

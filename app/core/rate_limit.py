@@ -7,16 +7,24 @@ from fastapi import Request
 from app.core.client_ip import get_client_ip
 from app.core.errors import AppError
 
+_SWEEP_EVERY = 200  # cada cuántas llamadas se limpian las claves vencidas
+
 
 class RateLimiter:
     """Ventana deslizante en memoria por clave (válido para una sola instancia)."""
 
     def __init__(self) -> None:
         self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._windows: dict[str, int] = {}
+        self._calls = 0
 
     def hit(self, key: str, limit: int, window_seconds: int) -> bool:
         """Registra un intento; False si se superó el límite."""
         now = time.monotonic()
+        self._calls += 1
+        if self._calls % _SWEEP_EVERY == 0:
+            self._sweep(now)
+        self._windows[key] = window_seconds
         hits = self._hits[key]
         while hits and now - hits[0] > window_seconds:
             hits.popleft()
@@ -25,8 +33,19 @@ class RateLimiter:
         hits.append(now)
         return True
 
+    def _sweep(self, now: float) -> None:
+        """Elimina las claves sin marcas vigentes (evita crecer sin límite)."""
+        for key in [
+            k
+            for k, hits in self._hits.items()
+            if not hits or now - hits[-1] > self._windows.get(k, 0)
+        ]:
+            del self._hits[key]
+            self._windows.pop(key, None)
+
     def reset(self) -> None:
         self._hits.clear()
+        self._windows.clear()
 
 
 limiter = RateLimiter()

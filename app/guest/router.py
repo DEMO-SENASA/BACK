@@ -1,15 +1,20 @@
-from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Cookie, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.schemas import MessageOut
 from app.core.db import get_session
 from app.core.rate_limit import rate_limit
-from app.core.security import create_guest_token
+from app.core.session import (
+    delete_session_cookie,
+    mark_new_session,
+    revoke_cookie_session,
+    set_session_cookie,
+    start_session,
+)
 from app.guest import service
-from app.guest.deps import COOKIE_NAME, GuestSession, get_guest_session
+from app.guest.deps import GuestSession, get_guest_session
 from app.guest.schemas import EmailCodeIn, GuestSessionOut, VerifyIn
 
 router = APIRouter(prefix="/guest", tags=["guest"])
@@ -39,17 +44,9 @@ async def verify(
 ) -> GuestSessionOut:
     settings = request.app.state.settings
     await service.verify_code(session, settings, data.email, data.code)
-    token = create_guest_token(data.email, settings.jwt_secret, service.SESSION_MINUTES)
-    response.set_cookie(
-        COOKIE_NAME,
-        token,
-        max_age=service.SESSION_MINUTES * 60,
-        path="/api",
-        httponly=True,
-        samesite="lax",
-        secure=settings.secure_cookies,
-    )
-    expires_at = datetime.now(UTC) + timedelta(minutes=service.SESSION_MINUTES)
+    token, expires_at = start_session(settings, "guest", data.email)
+    set_session_cookie(response, settings, "guest", token, expires_at)
+    mark_new_session(request, "guest", expires_at)
     return GuestSessionOut(email=data.email, expires_at=expires_at)
 
 
@@ -59,13 +56,10 @@ async def me(guest: Annotated[GuestSession, Depends(get_guest_session)]) -> Gues
 
 
 @router.post("/logout", status_code=204)
-async def logout(request: Request) -> Response:
+async def logout(
+    request: Request, session: Session, guest_session: Annotated[str | None, Cookie()] = None
+) -> Response:
+    await revoke_cookie_session(request, session, guest_session, "guest")
     response = Response(status_code=204)
-    response.delete_cookie(
-        COOKIE_NAME,
-        path="/api",
-        httponly=True,
-        samesite="lax",
-        secure=request.app.state.settings.secure_cookies,
-    )
+    delete_session_cookie(response, request.app.state.settings, "guest")
     return response

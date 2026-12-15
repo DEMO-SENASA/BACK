@@ -2,9 +2,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Request, Response, UploadFile
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.deps import get_optional_user
 from app.auth.models import User
+from app.core.db import get_session
 from app.core.errors import AppError
 from app.core.rate_limit import rate_limit
 from app.guest.deps import get_guest_session
@@ -28,14 +30,16 @@ class VehicleImportOut(BaseModel):
     errors: list[RowError]
 
 
-def require_internal_or_guest(
-    request: Request, user: Annotated[User | None, Depends(get_optional_user)]
+async def require_internal_or_guest(
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_session)],
+    user: Annotated[User | None, Depends(get_optional_user)],
 ) -> None:
     """Acepta sesión interna o de invitado verificado."""
     if user is not None:
         return
     try:
-        get_guest_session(request, request.cookies.get("guest_session"))
+        await get_guest_session(request, session, request.cookies.get("guest_session"))
     except AppError:
         raise AppError(
             "UNAUTHENTICATED", "Debes iniciar sesión o verificar tu correo.", 401

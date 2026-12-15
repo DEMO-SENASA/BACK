@@ -1,0 +1,5 @@
+{% extends "base.html" %}
+{% block title %}Ya tienes una cuenta{% endblock %}
+{% block intro %}Alguien intentó crear una cuenta con tu correo. Si fuiste tú, ya tienes una cuenta: ingresa con el botón o restablece tu contraseña. Si no fuiste tú, ignora este mensaje.{% endblock %}
+{% block cta %}Ingresar{% endblock %}
+{% block after %}{% if recover_link %}<p style="margin:8px 0 0 0;font-size:14px;"><a href="{{ recover_link }}" style="color:#183763;">¿Olvidaste tu contraseña? Restablécela aquí</a></p>{% endif %}{% endblock %}

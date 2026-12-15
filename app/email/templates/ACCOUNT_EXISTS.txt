@@ -1,0 +1,15 @@
+Ya tienes una cuenta en ReservaEspacios
+
+Hola {{ full_name }},
+
+Alguien intentó crear una cuenta con tu correo. Si fuiste tú, ya tienes una cuenta: ingresa o restablece tu contraseña.
+
+{% if link %}Ingresar:
+{{ link }}
+
+{% endif %}{% if recover_link %}Restablecer contraseña:
+{{ recover_link }}
+
+{% endif %}Si no fuiste tú, ignora este mensaje.
+
+{% include "_footer.txt" %}

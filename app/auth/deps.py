@@ -8,9 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.models import User
 from app.core.db import get_session
 from app.core.errors import AppError
-from app.core.security import decode_token
-
-COOKIE_NAME = "access_token"
+from app.core.session import authenticate, renew_session
 
 
 def _unauthenticated() -> AppError:
@@ -22,11 +20,7 @@ async def get_current_user(
     session: Annotated[AsyncSession, Depends(get_session)],
     access_token: Annotated[str | None, Cookie()] = None,
 ) -> User:
-    if not access_token:
-        raise _unauthenticated()
-    claims = decode_token(access_token, request.app.state.settings.jwt_secret)
-    if claims is None:
-        raise _unauthenticated()
+    claims = await authenticate(request, session, access_token, "user", _unauthenticated)
     try:
         user_id = uuid.UUID(claims["sub"])
     except (KeyError, ValueError):
@@ -34,6 +28,11 @@ async def get_current_user(
     user = await session.get(User, user_id)
     if user is None or user.status != "ACTIVE":
         raise _unauthenticated()
+    # Contraseña restablecida después de iniciar esta sesión: la sesión ya no vale.
+    valid_after = user.sessions_valid_after
+    if valid_after is not None and claims["auth_time"] < valid_after.timestamp():
+        raise _unauthenticated()
+    renew_session(request, "user", claims)  # solo con la sesión y el usuario ya validados
     return user
 
 

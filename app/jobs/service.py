@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import exists, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.session import purge_expired, purge_login_attempts
 from app.domain.enums import RequestStatus as S
 from app.domain.enums import Role
 from app.domain.timeutils import to_lima
@@ -127,5 +128,8 @@ async def run_all(
             summary["reminders"] = await send_reminders(session, now)
         async with session_factory() as session:
             summary["anonymized"] = await anonymize_expired(session)
+        async with session_factory() as session:
+            await purge_expired(session)  # limpieza sin contador en el resumen
+            await purge_login_attempts(session)
     summary["emails_sent"] = await dispatch_due(session_factory, sender)
     return summary

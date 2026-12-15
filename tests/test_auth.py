@@ -40,7 +40,6 @@ async def register_body(db, **over) -> dict:
         "email": "nuevo@senasa.gob.pe",
         "full_name": "Nuevo Usuario",
         "org_unit_id": await org_unit_id(db),
-        "password": PASSWORD,
     }
     return body | over
 
@@ -72,12 +71,6 @@ async def test_register_domain_not_allowed(client, db):
     assert r.json()["error"]["code"] == "EMAIL_DOMAIN_NOT_ALLOWED"
 
 
-async def test_register_weak_password(client, db):
-    r = await client.post("/api/auth/register", json=await register_body(db, password="corta1"))
-    assert r.status_code == 422
-    assert r.json()["error"]["code"] == "WEAK_PASSWORD"
-
-
 async def test_register_ok_and_repeat(client, db):
     body = await register_body(db)
     r = await client.post("/api/auth/register", json=body)
@@ -86,6 +79,10 @@ async def test_register_ok_and_repeat(client, db):
     assert await scalar(db, "SELECT status FROM users WHERE email='nuevo@senasa.gob.pe'") == (
         "PENDING_ACTIVATION"
     )
+    assert (
+        await scalar(db, "SELECT password_hash FROM users WHERE email='nuevo@senasa.gob.pe'")
+        is None
+    )
     link = await last_link(db, "ACTIVATION")
     assert link.startswith("http://localhost:5173/activar?token=")
 
@@ -93,20 +90,26 @@ async def test_register_ok_and_repeat(client, db):
     assert r2.status_code == 202 and r2.json() == generic
     assert await scalar(db, "SELECT count(*) FROM users WHERE email='nuevo@senasa.gob.pe'") == 1
     assert await scalar(db, "SELECT count(*) FROM email_outbox") == 2
-    # el enlace anterior quedó invalidado
-    r3 = await client.post("/api/auth/activate", json={"token": token_of(link)})
-    assert r3.status_code == 400
+    # el enlace anterior sigue válido (un tercero no puede anularlo)
+    r3 = await client.post(
+        "/api/auth/activate", json={"token": token_of(link), "password": PASSWORD}
+    )
+    assert r3.status_code == 204
 
 
-async def test_register_existing_active_changes_nothing(client, db):
+async def test_register_existing_active_sends_account_exists(client, db):
     await make_user(db, email="ana@senasa.gob.pe")
+    new = await client.post("/api/auth/register", json=await register_body(db))
     body = await register_body(db, email="ana@senasa.gob.pe", full_name="Otra Persona")
     r = await client.post("/api/auth/register", json=body)
-    assert r.status_code == 202
+    assert r.status_code == 202 and r.json() == new.json()
     assert await scalar(db, "SELECT full_name FROM users WHERE email='ana@senasa.gob.pe'") == (
         "Ana Pérez"
     )
-    assert await scalar(db, "SELECT count(*) FROM email_outbox") == 0
+    assert (
+        await scalar(db, "SELECT count(*) FROM email_outbox WHERE template='ACCOUNT_EXISTS'") == 1
+    )
+    assert await scalar(db, "SELECT count(*) FROM email_outbox WHERE template='ACTIVATION'") == 1
 
 
 # --- activación ---
@@ -115,11 +118,12 @@ async def test_register_existing_active_changes_nothing(client, db):
 async def test_activate_flow(client, db):
     await client.post("/api/auth/register", json=await register_body(db))
     token = token_of(await last_link(db, "ACTIVATION"))
-    assert (await client.post("/api/auth/activate", json={"token": token})).status_code == 204
+    ok = await client.post("/api/auth/activate", json={"token": token, "password": PASSWORD})
+    assert ok.status_code == 204
     r = await login(client, "nuevo@senasa.gob.pe")
     assert r.status_code == 200
     # token usado
-    again = await client.post("/api/auth/activate", json={"token": token})
+    again = await client.post("/api/auth/activate", json={"token": token, "password": PASSWORD})
     assert again.status_code == 400 and again.json()["error"]["code"] == "TOKEN_INVALID"
 
 
@@ -129,15 +133,16 @@ async def test_activate_expired(client, db):
     async with db() as s:
         await s.execute(text("UPDATE auth_tokens SET expires_at = now() - interval '1 minute'"))
         await s.commit()
-    r = await client.post("/api/auth/activate", json={"token": token})
+    r = await client.post("/api/auth/activate", json={"token": token, "password": PASSWORD})
     assert r.status_code == 400
 
 
-async def test_activate_seeded_admin_requires_password(client, db):
-    token = await cli._activation_link("admin@senasa.gob.pe")
-    token = token_of(token)
+async def test_activate_requires_password(client, db):
+    token = token_of(await cli._activation_link("admin@senasa.gob.pe"))
     r = await client.post("/api/auth/activate", json={"token": token})
-    assert r.status_code == 422 and r.json()["error"]["code"] == "PASSWORD_REQUIRED"
+    assert r.status_code == 422
+    weak = await client.post("/api/auth/activate", json={"token": token, "password": "corta1"})
+    assert weak.status_code == 422 and weak.json()["error"]["code"] == "WEAK_PASSWORD"
     r = await client.post("/api/auth/activate", json={"token": token, "password": PASSWORD})
     assert r.status_code == 204
     assert (await login(client, "admin@senasa.gob.pe")).status_code == 200
@@ -258,8 +263,8 @@ async def test_csrf_foreign_origin(client, db):
 
 
 async def test_login_rate_limit(client, db):
-    for _ in range(10):
-        r = await login(client, "nadie@senasa.gob.pe")
+    for i in range(10):  # correos distintos: el bloqueo por correo no interviene
+        r = await login(client, f"nadie{i}@senasa.gob.pe")
         assert r.status_code == 401
     r = await login(client, "nadie@senasa.gob.pe")
     assert r.status_code == 429 and r.json()["error"]["code"] == "RATE_LIMITED"

@@ -1,13 +1,13 @@
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Annotated
 
-from fastapi import Cookie, Request
+from fastapi import Cookie, Depends, Request
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.db import get_session
 from app.core.errors import AppError
-from app.core.security import decode_guest_token
-
-COOKIE_NAME = "guest_session"
+from app.core.session import authenticate, renew_session
 
 
 @dataclass
@@ -16,19 +16,20 @@ class GuestSession:
     expires_at: datetime
 
 
-def get_guest_session(
-    request: Request, guest_session: Annotated[str | None, Cookie()] = None
+def _unauthenticated() -> AppError:
+    return AppError("GUEST_UNAUTHENTICATED", "Verifica tu correo para continuar.", 401)
+
+
+async def get_guest_session(
+    request: Request,
+    db: Annotated[AsyncSession, Depends(get_session)],
+    guest_session: Annotated[str | None, Cookie()] = None,
 ) -> GuestSession:
-    claims = (
-        decode_guest_token(guest_session, request.app.state.settings.jwt_secret)
-        if guest_session
-        else None
-    )
-    if claims is None or not claims.get("sub"):
-        raise AppError("GUEST_UNAUTHENTICATED", "Verifica tu correo para continuar.", 401)
-    return GuestSession(claims["sub"], datetime.fromtimestamp(claims["exp"], UTC))
+    claims = await authenticate(request, db, guest_session, "guest", _unauthenticated)
+    info = renew_session(request, "guest", claims)
+    return GuestSession(claims["sub"], info.expires_at)
 
 
-def get_guest_email(request: Request, guest_session: Annotated[str | None, Cookie()] = None) -> str:
-    """Dependencia para la Fase 3: correo verificado del invitado."""
-    return get_guest_session(request, guest_session).email
+async def get_guest_email(guest: Annotated[GuestSession, Depends(get_guest_session)]) -> str:
+    """Correo verificado del invitado."""
+    return guest.email

@@ -9,7 +9,11 @@ class EmailIn(BaseModel):
     @field_validator("email", mode="after")
     @classmethod
     def _lower(cls, v: str) -> str:
-        return v.strip().lower()
+        v = v.strip().lower()
+        # Se evitan correos con caracteres parecidos a ASCII (suplantación) en la parte local.
+        if not v.rsplit("@", 1)[0].isascii():
+            raise ValueError("El correo solo puede usar caracteres ASCII antes de la @.")
+        return v
 
 
 class RegisterIn(EmailIn):
@@ -17,12 +21,11 @@ class RegisterIn(EmailIn):
     org_unit_id: uuid.UUID
     position: str | None = Field(default=None, max_length=200)
     phone: str | None = Field(default=None, max_length=30)
-    password: str = Field(max_length=128)
 
 
 class ActivateIn(BaseModel):
     token: str = Field(min_length=10, max_length=200)
-    password: str | None = Field(default=None, max_length=128)
+    password: str = Field(max_length=128)
 
 
 class LoginIn(EmailIn):

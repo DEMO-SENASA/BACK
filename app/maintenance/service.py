@@ -1,30 +1,24 @@
 """Mantenimiento (§8): anonimización de datos personales vencidos."""
 
-from sqlalchemy import func, select, text, update
+import logging
+
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.models import AuthToken
-from app.requests.models import ReservationRequest
 from app.settings.service import SettingsService
 
-TRACKING_PURPOSE = "GUEST_TRACKING"
+log = logging.getLogger(__name__)
 
 
 async def anonymize_expired(session: AsyncSession) -> int:
-    """Anonimiza solicitudes externas resueltas fuera del plazo de retención; devuelve cuántas."""
-    hours = await SettingsService(session).get("personal_data_retention_hours")
+    """Anonimiza solicitudes externas vencidas y purga códigos de invitado; devuelve cuántas."""
+    hours = int(await SettingsService(session).get("personal_data_retention_hours"))
     count = await session.scalar(
-        text("SELECT anonymize_expired_requests(make_interval(hours => :h))"), {"h": int(hours)}
+        text("SELECT anonymize_expired_requests(make_interval(hours => :h))"), {"h": hours}
     )
-    anonymized = select(ReservationRequest.id).where(ReservationRequest.anonymized_at.is_not(None))
-    await session.execute(
-        update(AuthToken)
-        .where(
-            AuthToken.purpose == TRACKING_PURPOSE,
-            AuthToken.used_at.is_(None),
-            AuthToken.request_id.in_(anonymized),
-        )
-        .values(used_at=func.now())
+    purged = await session.scalar(
+        text("SELECT purge_guest_codes(make_interval(hours => :h))"), {"h": hours}
     )
     await session.commit()
+    log.info("Mantenimiento: %s solicitudes anonimizadas, %s códigos purgados", count, purged)
     return int(count or 0)

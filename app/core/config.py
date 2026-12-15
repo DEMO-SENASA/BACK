@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _EXAMPLE_SECRETS = {"cambia-este-valor-por-uno-aleatorio"}
@@ -27,7 +27,11 @@ class Settings(BaseSettings):
     db_max_overflow: int = 2
     timezone: str = "America/Lima"
     jwt_secret: str
-    access_token_minutes: int = 480
+    # Vencimiento de sesión: inactividad (se renueva con cada petición) y máximo absoluto.
+    session_idle_minutes: int = Field(30, gt=0)
+    session_max_hours: int = Field(8, gt=0)
+    guest_session_idle_minutes: int = Field(30, gt=0)
+    guest_session_max_minutes: int = Field(120, gt=0)
     frontend_base_url: str = "http://localhost:5173"
     audit_ip_salt: str | None = None  # clave del HMAC de IP en auditoría; por defecto JWT_SECRET
     trusted_proxy_hops: int = 0  # proxies de confianza delante de la API (X-Forwarded-For)
@@ -60,6 +64,16 @@ class Settings(BaseSettings):
         if self.expose_docs is None:
             return self.environment != "production"
         return self.expose_docs
+
+    @model_validator(mode="after")
+    def _check_sessions(self) -> "Settings":
+        if self.session_idle_minutes > self.session_max_hours * 60:
+            raise ValueError("SESSION_IDLE_MINUTES no puede superar SESSION_MAX_HOURS")
+        if self.guest_session_idle_minutes > self.guest_session_max_minutes:
+            raise ValueError(
+                "GUEST_SESSION_IDLE_MINUTES no puede superar GUEST_SESSION_MAX_MINUTES"
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_production(self) -> "Settings":

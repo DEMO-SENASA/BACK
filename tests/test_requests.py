@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import text
 
 from app.auth.models import User
-from app.core.security import create_guest_token
+from app.core.security import issue_session_token
 from app.domain.enums import ActorType
 from app.domain.timeutils import LIMA, compute_response_due
 from app.requests.schemas import AuditoriumRequestIn
@@ -98,7 +98,12 @@ async def as_user(client, db, **kw) -> object:
 
 
 def as_guest(client, email=EMAIL) -> None:
-    client.cookies.set("guest_session", create_guest_token(email, SECRET, 30))
+    client.cookies.set(
+        "guest_session",
+        issue_session_token(email, "guest", SECRET, timedelta(minutes=30), timedelta(minutes=120))[
+            0
+        ],
+    )
 
 
 async def post(client, body, url="/api/requests"):

@@ -11,7 +11,17 @@ from tests.test_auth import scalar
 EMAIL = "externo@gmail.com"
 
 
+async def age_codes(db) -> None:
+    """Simula que pasó la espera entre envíos de código."""
+    async with db() as s:
+        await s.execute(
+            text("UPDATE auth_tokens SET created_at = created_at - interval '2 minutes'")
+        )
+        await s.commit()
+
+
 async def request_code(client, db, email=EMAIL) -> str:
+    await age_codes(db)
     r = await client.post("/api/guest/email-code", json={"email": email})
     assert r.status_code == 202, r.text
     return await scalar(
@@ -93,9 +103,11 @@ async def test_new_code_invalidates_previous(client, db):
 
 async def test_rate_limit_by_email(client, db):
     for _ in range(3):
+        await age_codes(db)
         assert (
             await client.post("/api/guest/email-code", json={"email": EMAIL})
         ).status_code == 202
+    await age_codes(db)
     r = await client.post("/api/guest/email-code", json={"email": EMAIL})
     assert r.status_code == 429
 

@@ -1,10 +1,10 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Cookie, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import service
-from app.auth.deps import COOKIE_NAME, get_current_user
+from app.auth.deps import get_current_user
 from app.auth.models import User
 from app.auth.schemas import (
     ActivateIn,
@@ -16,9 +16,17 @@ from app.auth.schemas import (
     RegisterIn,
     ResetPasswordIn,
 )
+from app.core.client_ip import get_client_ip
 from app.core.db import get_session
 from app.core.rate_limit import rate_limit
-from app.core.security import create_access_token
+from app.core.security import hash_login_ip
+from app.core.session import (
+    delete_session_cookie,
+    mark_new_session,
+    revoke_cookie_session,
+    set_session_cookie,
+    start_session,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 org_units_router = APIRouter(tags=["auth"])
@@ -51,29 +59,21 @@ async def activate(data: ActivateIn, session: Session) -> Response:
 )
 async def login(data: LoginIn, session: Session, request: Request, response: Response) -> MeOut:
     settings = request.app.state.settings
-    user = await service.login(session, data.email, data.password)
-    response.set_cookie(
-        COOKIE_NAME,
-        create_access_token(user.id, settings.jwt_secret, settings.access_token_minutes),
-        max_age=settings.access_token_minutes * 60,
-        path="/api",
-        httponly=True,
-        samesite="lax",
-        secure=settings.secure_cookies,
-    )
+    ip_hash = hash_login_ip(settings.jwt_secret, get_client_ip(request))
+    user = await service.login(session, data.email, data.password, ip_hash)
+    token, expires_at = start_session(settings, "user", str(user.id))
+    set_session_cookie(response, settings, "user", token, expires_at)
+    mark_new_session(request, "user", expires_at)
     return service.to_me(user)
 
 
 @router.post("/logout", status_code=204)
-async def logout(request: Request) -> Response:
+async def logout(
+    request: Request, session: Session, access_token: Annotated[str | None, Cookie()] = None
+) -> Response:
+    await revoke_cookie_session(request, session, access_token, "user")
     response = Response(status_code=204)
-    response.delete_cookie(
-        COOKIE_NAME,
-        path="/api",
-        httponly=True,
-        samesite="lax",
-        secure=request.app.state.settings.secure_cookies,
-    )
+    delete_session_cookie(response, request.app.state.settings, "user")
     return response
 
 

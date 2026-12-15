@@ -25,6 +25,7 @@ ACTIVATION_HOURS = 24
 RESET_HOURS = 1
 MAX_FAILED_LOGINS = 5
 LOCK_MINUTES = 15
+MAX_FAILED_PER_ACCOUNT_HOUR = 50  # tope global por correo, sin importar la IP
 
 GENERIC_REGISTER_MESSAGE = "Si el correo es válido, te enviamos un enlace para activar tu cuenta."
 GENERIC_FORGOT_MESSAGE = (
@@ -71,8 +72,7 @@ async def allowed_domain(session: AsyncSession) -> str:
     return str(value or "senasa.gob.pe").lower()
 
 
-async def issue_token(session: AsyncSession, user: User, purpose: str, hours: int) -> str:
-    """Invalida los tokens vigentes del mismo propósito y crea uno nuevo (devuelve el crudo)."""
+async def _invalidate_tokens(session: AsyncSession, user: User, purpose: str) -> None:
     await session.execute(
         update(AuthToken)
         .where(
@@ -82,6 +82,14 @@ async def issue_token(session: AsyncSession, user: User, purpose: str, hours: in
         )
         .values(used_at=_now())
     )
+
+
+async def issue_token(
+    session: AsyncSession, user: User, purpose: str, hours: int, *, invalidate_previous: bool = True
+) -> str:
+    """Crea un token nuevo (devuelve el crudo); por defecto invalida los vigentes del propósito."""
+    if invalidate_previous:
+        await _invalidate_tokens(session, user, purpose)
     raw = new_opaque_token()
     session.add(
         AuthToken(
@@ -106,28 +114,49 @@ def enqueue_activation_email(session: AsyncSession, settings: Settings, user: Us
 
 
 async def register(session: AsyncSession, settings: Settings, data: RegisterIn) -> None:
+    """Registro sin contraseña. Nunca modifica una cuenta existente y responde siempre igual."""
     domain = await allowed_domain(session)
     if not data.email.endswith(f"@{domain}"):
         raise AppError("EMAIL_DOMAIN_NOT_ALLOWED", f"Usa tu correo institucional @{domain}.", 422)
-    check_password_policy(data.password)
     org_unit = await session.get(OrgUnit, data.org_unit_id)
     if org_unit is None or not org_unit.active:
         raise AppError("ORG_UNIT_INVALID", "Selecciona una unidad orgánica válida.", 422)
 
     user = await get_user_by_email(session, data.email)
+    if user is not None and user.status == "ACTIVE":
+        base = settings.frontend_base_url
+        enqueue_email(
+            session,
+            to=user.email,
+            template="ACCOUNT_EXISTS",
+            context={
+                "full_name": user.full_name,
+                "link": f"{base}/ingresar",
+                "recover_link": f"{base}/recuperar",
+            },
+            payload={"link": f"{base}/ingresar"},
+        )
+        await session.commit()
+        return
     if user is not None and user.status != "PENDING_ACTIVATION":
-        return  # no se revela que la cuenta existe
+        return  # deshabilitada: no se revela ni se escribe nada
     if user is None:
-        user = User(email=data.email, status="PENDING_ACTIVATION")
+        user = User(
+            email=data.email,
+            status="PENDING_ACTIVATION",
+            full_name=data.full_name.strip(),
+            org_unit_id=data.org_unit_id,
+            position=data.position,
+            phone=data.phone,
+        )
         session.add(user)
         user.roles = [UserRole(role="SOLICITANTE")]
-    user.full_name = data.full_name.strip()
-    user.org_unit_id = data.org_unit_id
-    user.position = data.position
-    user.phone = data.phone
-    user.password_hash = hash_password(data.password)
-    await session.flush()
-    raw = await issue_token(session, user, "ACTIVATION", ACTIVATION_HOURS)
+        await session.flush()
+    # Cuenta pendiente: solo se reenvía la activación; los enlaces anteriores siguen válidos para
+    # que un tercero no pueda anular el enlace que recibió el dueño del correo.
+    raw = await issue_token(
+        session, user, "ACTIVATION", ACTIVATION_HOURS, invalidate_previous=False
+    )
     enqueue_activation_email(session, settings, user, raw)
     await session.commit()
 
@@ -146,42 +175,92 @@ async def _find_valid_token(session: AsyncSession, raw: str, purpose: str) -> Au
     return token
 
 
-async def activate(session: AsyncSession, token_raw: str, password: str | None) -> None:
+async def activate(session: AsyncSession, token_raw: str, password: str) -> None:
     token = await _find_valid_token(session, token_raw, "ACTIVATION")
     user = await session.get(User, token.user_id)
     if user is None or user.status != "PENDING_ACTIVATION":
         raise AppError("TOKEN_INVALID", "El enlace no es válido o ya venció.", 400)
-    if password is None and user.password_hash is None:
-        raise AppError("PASSWORD_REQUIRED", "Define una contraseña para activar tu cuenta.", 422)
-    if password is not None:
-        check_password_policy(password)
-        user.password_hash = hash_password(password)
+    check_password_policy(password)
+    user.password_hash = hash_password(password)
     user.status = "ACTIVE"
-    token.used_at = _now()
+    await _invalidate_tokens(session, user, "ACTIVATION")  # incluye este y los demás enlaces
     await session.commit()
 
 
-async def login(session: AsyncSession, email: str, password: str) -> User:
+def _locked_error(minutes: int) -> AppError:
+    return AppError(
+        "ACCOUNT_LOCKED",
+        f"Cuenta bloqueada temporalmente. Intenta nuevamente en {minutes} minutos.",
+        423,
+        {"minutes_remaining": minutes},
+    )
+
+
+async def _check_lock(session: AsyncSession, email: str, ip_hash: str) -> None:
+    """423 si el par (correo, IP) está bloqueado o el correo supera el tope global por hora.
+
+    No consulta `users`: aplica igual a correos inexistentes (no revela si la cuenta existe).
+    """
+    remaining = await session.scalar(
+        text(
+            "SELECT EXTRACT(EPOCH FROM locked_until - now()) FROM login_attempts "
+            "WHERE email = :email AND ip_hash = :ip AND locked_until > now()"
+        ),
+        {"email": email, "ip": ip_hash},
+    )
+    if remaining is not None:
+        raise _locked_error(max(1, int(remaining // 60) + 1))
+    total = await session.scalar(
+        text(
+            "SELECT COALESCE(sum(failed_count), 0) FROM login_attempts "
+            "WHERE email = :email AND updated_at > now() - interval '1 hour'"
+        ),
+        {"email": email},
+    )
+    if total >= MAX_FAILED_PER_ACCOUNT_HOUR:
+        raise _locked_error(LOCK_MINUTES)
+
+
+async def _register_failure(session: AsyncSession, email: str, ip_hash: str) -> None:
+    """Upsert atómico del contador: sin carreras entre intentos simultáneos."""
+    await session.execute(
+        text(
+            """
+            INSERT INTO login_attempts (email, ip_hash, failed_count, window_started_at)
+            VALUES (:email, :ip, 1, now())
+            ON CONFLICT (email, ip_hash) DO UPDATE SET
+              failed_count = CASE
+                WHEN login_attempts.window_started_at < now() - make_interval(mins => :lock)
+                THEN 1 ELSE login_attempts.failed_count + 1 END,
+              window_started_at = CASE
+                WHEN login_attempts.window_started_at < now() - make_interval(mins => :lock)
+                THEN now() ELSE login_attempts.window_started_at END,
+              locked_until = CASE
+                WHEN (CASE
+                    WHEN login_attempts.window_started_at < now() - make_interval(mins => :lock)
+                    THEN 1 ELSE login_attempts.failed_count + 1 END) >= :max
+                THEN now() + make_interval(mins => :lock)
+                ELSE login_attempts.locked_until END
+            """
+        ),
+        {"email": email, "ip": ip_hash, "lock": LOCK_MINUTES, "max": MAX_FAILED_LOGINS},
+    )
+
+
+async def clear_login_attempts(session: AsyncSession, email: str) -> None:
+    """Borra los intentos de un correo (restablecimiento de contraseña, desbloqueo)."""
+    await session.execute(text("DELETE FROM login_attempts WHERE email = :email"), {"email": email})
+
+
+async def login(session: AsyncSession, email: str, password: str, ip_hash: str) -> User:
+    email = email.strip().lower()
+    await _check_lock(session, email, ip_hash)
     user = await get_user_by_email(session, email)
-    if user is None:
-        verify_password(password, _DUMMY_HASH)
-        raise AppError("INVALID_CREDENTIALS", "Correo o contraseña incorrectos.", 401)
 
-    now = _now()
-    if user.locked_until and user.locked_until > now:
-        minutes = max(1, int((user.locked_until - now).total_seconds() // 60) + 1)
-        raise AppError(
-            "ACCOUNT_LOCKED",
-            f"Cuenta bloqueada temporalmente. Intenta nuevamente en {minutes} minutos.",
-            423,
-            {"minutes_remaining": minutes},
-        )
-
-    if not verify_password(password, user.password_hash or _DUMMY_HASH):
-        user.failed_login_count += 1
-        if user.failed_login_count >= MAX_FAILED_LOGINS:
-            user.locked_until = now + timedelta(minutes=LOCK_MINUTES)
-            user.failed_login_count = 0
+    if user is None or not verify_password(password, user.password_hash or _DUMMY_HASH):
+        if user is None:
+            verify_password(password, _DUMMY_HASH)  # iguala el tiempo con un usuario real
+        await _register_failure(session, email, ip_hash)
         await session.commit()
         raise AppError("INVALID_CREDENTIALS", "Correo o contraseña incorrectos.", 401)
 
@@ -194,9 +273,11 @@ async def login(session: AsyncSession, email: str, password: str) -> User:
     if user.status != "ACTIVE":
         raise AppError("INVALID_CREDENTIALS", "Correo o contraseña incorrectos.", 401)
 
-    user.failed_login_count = 0
-    user.locked_until = None
-    user.last_login_at = now
+    await session.execute(
+        text("DELETE FROM login_attempts WHERE email = :email AND ip_hash = :ip"),
+        {"email": email, "ip": ip_hash},
+    )
+    user.last_login_at = _now()
     await session.commit()
     return user
 
@@ -224,8 +305,8 @@ async def reset_password(session: AsyncSession, token_raw: str, password: str) -
     if user is None or user.status != "ACTIVE":
         raise AppError("TOKEN_INVALID", "El enlace no es válido o ya venció.", 400)
     user.password_hash = hash_password(password)
-    user.failed_login_count = 0
-    user.locked_until = None
+    await clear_login_attempts(session, user.email)
+    user.sessions_valid_after = _now()  # invalida las sesiones iniciadas antes
     await session.execute(
         update(AuthToken)
         .where(

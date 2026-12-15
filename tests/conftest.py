@@ -78,7 +78,7 @@ async def db():
     async with engine.connect() as conn:
         await conn.execute(
             text(
-                "TRUNCATE auth_tokens, email_outbox, request_assignments, request_events, "
+                "TRUNCATE auth_tokens, login_attempts, revoked_sessions, email_outbox, request_assignments, request_events, "
                 "request_guests, reservation_requests, space_blocks, app_settings, "
                 "user_roles, users, spaces, org_units, activity_types CASCADE"
             )

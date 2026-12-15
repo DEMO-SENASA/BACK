@@ -26,7 +26,10 @@ Documentación interactiva: http://localhost:8000/docs · Salud: `GET /api/healt
 | `ENVIRONMENT` | `local`, `test` o `production` | `local` |
 | `CORS_ORIGINS` | Lista JSON de orígenes permitidos (también valida `Origin` en escrituras) | `["http://localhost:5173"]` |
 | `JWT_SECRET` | Secreto para firmar los JWT (obligatorio) | — |
-| `ACCESS_TOKEN_MINUTES` | Vigencia de la sesión | `480` |
+| `SESSION_IDLE_MINUTES` | Cierre de sesión interna por inactividad (cada petición renueva) | `30` |
+| `SESSION_MAX_HOURS` | Duración máxima absoluta de la sesión interna | `8` |
+| `GUEST_SESSION_IDLE_MINUTES` | Inactividad de la sesión de invitado | `30` |
+| `GUEST_SESSION_MAX_MINUTES` | Duración máxima de la sesión de invitado | `120` |
 | `FRONTEND_BASE_URL` | Base de los enlaces de los correos | `http://localhost:5173` |
 | `COOKIE_SECURE` | Cookie `Secure`; por defecto solo en `production` | auto |
 
@@ -40,6 +43,10 @@ Usuarios internos con correo `@senasa.gob.pe` (dominio en `app_settings.allowed_
 
 - Registro (`POST /api/auth/register`) crea la cuenta `PENDING_ACTIVATION` y encola un correo con
   `{FRONTEND_BASE_URL}/activar?token=...` (vale 24 h). Se activa con `POST /api/auth/activate`.
+- Sesión: cada petición autenticada renueva la cookie (inactividad) sin pasar del máximo absoluto; las
+  respuestas llevan `X-Session-Expires-At` y `X-Session-Kind`. `X-Session-Renew: 0` consulta sin renovar.
+  Vencida: 401 `SESSION_EXPIRED`. El logout revoca el `sid` (tabla `revoked_sessions`, se purga en los jobs)
+  y restablecer la contraseña invalida las sesiones previas (`users.sessions_valid_after`).
 - Login (`POST /api/auth/login`) deja la cookie `access_token` (JWT HS256, httpOnly, SameSite=Lax,
   path `/api`). El front debe enviar `credentials: "include"`. Las escrituras con `Origin` ajeno
   a `CORS_ORIGINS` se rechazan (`CSRF_ORIGIN`). 5 fallos seguidos bloquean 15 minutos.
